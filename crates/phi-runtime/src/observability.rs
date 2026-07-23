@@ -185,11 +185,8 @@ fn sanitize_runtime_event(event: &RuntimeEvent) -> Value {
         RuntimeEvent::ContextUpdated { .. }
         | RuntimeEvent::CatalogUpdated { .. }
         | RuntimeEvent::ActivityChanged { .. }
-        | RuntimeEvent::ContextCompactionStatus { .. }
-        | RuntimeEvent::ToolRouteSelected { .. } => sanitize_serialized(event),
-        RuntimeEvent::ApprovalRequested { name, .. } => json!({
-            "type": "approval_requested", "name": name, "detail": "[redacted]"
-        }),
+        | RuntimeEvent::BackgroundStarted { .. }
+        | RuntimeEvent::BackgroundCompleted { .. } => sanitize_serialized(event),
         RuntimeEvent::ModelDelta { content } => {
             json!({ "type": "model_delta", "content_bytes": content.len() })
         }
@@ -216,6 +213,32 @@ fn sanitize_runtime_event(event: &RuntimeEvent) -> Value {
         RuntimeEvent::ToolCompleted { call_id, name, .. } => json!({
             "type": "tool_completed", "call_id": call_id, "name": name,
             "result": "[redacted]"
+        }),
+        RuntimeEvent::CapabilityStarted {
+            execution_id,
+            call_id,
+            name,
+            ..
+        } => json!({
+            "type": "capability_started",
+            "execution_id": execution_id,
+            "call_id": call_id,
+            "name": name,
+            "label": "[redacted]"
+        }),
+        RuntimeEvent::CapabilityCompleted {
+            execution_id,
+            call_id,
+            name,
+            duration_ms,
+            error,
+        } => json!({
+            "type": "capability_completed",
+            "execution_id": execution_id,
+            "call_id": call_id,
+            "name": name,
+            "duration_ms": duration_ms,
+            "error": error.as_deref().map(redact_error)
         }),
         RuntimeEvent::Finished { content } => {
             json!({ "type": "finished", "content_bytes": content.len() })
@@ -320,12 +343,13 @@ mod tests {
         );
         observer.runtime_event(&RuntimeEvent::ToolStarted {
             call_id: "call-1".into(),
-            name: "exec_command".into(),
+            name: "execute".into(),
             arguments: json!({ "token": "secret", "cmd": "cat ~/.ssh/id_rsa" }),
         });
-        observer.runtime_event(&RuntimeEvent::ApprovalRequested {
-            name: "exec_command".into(),
-            detail: "approve cat ~/.ssh/id_rsa with secret".into(),
+        observer.runtime_event(&RuntimeEvent::ToolCompleted {
+            call_id: "call-1".into(),
+            name: "execute".into(),
+            result: json!({ "secret": "private-token" }),
         });
         observer.runtime_event(&RuntimeEvent::Finished {
             content: "private answer".into(),
@@ -346,7 +370,7 @@ mod tests {
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
             .collect::<Vec<_>>();
         assert_eq!(values[0]["event"]["type"], "tool_started");
-        assert_eq!(values[1]["event"]["type"], "approval_requested");
+        assert_eq!(values[1]["event"]["type"], "tool_completed");
         assert_eq!(values[2]["event"]["type"], "finished");
         assert!(!runtime.contains("secret"));
         assert!(!runtime.contains("id_rsa"));

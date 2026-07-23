@@ -1,4 +1,4 @@
-use std::{fs, path::PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 
@@ -19,27 +19,15 @@ impl PhiHome {
     }
 
     pub fn config(&self) -> PathBuf {
-        self.root.join("config.json")
+        self.root.join("config.js")
     }
 
-    pub fn scheme_config(&self) -> PathBuf {
-        self.root.join("config.scm")
+    pub fn import_map(&self) -> PathBuf {
+        self.builtins().join("import_map.json")
     }
 
-    pub fn state(&self) -> PathBuf {
-        self.root.join("state.json")
-    }
-
-    pub fn plugin_lock(&self) -> PathBuf {
-        self.root.join("plugins.lock.json")
-    }
-
-    pub fn plugins(&self) -> PathBuf {
-        self.root.join("plugins")
-    }
-
-    pub fn skills(&self) -> PathBuf {
-        self.root.join("skills")
+    pub fn deno_lock(&self) -> PathBuf {
+        self.root.join("deno.lock")
     }
 
     pub fn sessions(&self) -> PathBuf {
@@ -47,38 +35,10 @@ impl PhiHome {
     }
 
     pub fn builtins(&self) -> PathBuf {
-        let root = self.builtin_version_root();
-        let Ok(current) = fs::read_to_string(root.join("current")) else {
-            return root;
-        };
-        let current = current.trim();
-        if current.is_empty()
-            || !current
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        {
-            return root;
-        }
-        let snapshot = root.join(current);
-        if matches!(
-            fs::symlink_metadata(&snapshot),
-            Ok(metadata) if metadata.file_type().is_dir()
-        ) {
-            snapshot
-        } else {
-            root
-        }
-    }
-
-    pub fn builtin_version_root(&self) -> PathBuf {
         self.root.join("builtins").join(env!("CARGO_PKG_VERSION"))
     }
 
-    pub fn builtin_skills(&self) -> PathBuf {
-        self.builtins().join("skills")
-    }
-
-    pub fn official_plugin_state(&self) -> PathBuf {
-        self.builtins().join("official-plugins-state.json")
+    pub fn plugin_host(&self) -> PathBuf {
+        self.builtins().join("host.js")
     }
 }

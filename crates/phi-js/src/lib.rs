@@ -1,0 +1,981 @@
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Instant,
+};
+
+use anyhow::{Context, Result, bail};
+use deno_core::{JsRuntime, JsRuntimeForSnapshot, OpState, RuntimeOptions, serde_v8, v8};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdin, Command},
+    sync::{Mutex, mpsc},
+};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+pub const PROTOCOL_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapabilitySpec {
+    pub name: String,
+    pub signature: String,
+    pub description: String,
+    pub returns: String,
+    pub errors: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelSpec {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+    pub provider: String,
+    pub context_window: u64,
+    pub default_reasoning: String,
+    pub reasoning: Vec<String>,
+    pub default_service_tier: String,
+    pub service_tiers: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Registry {
+    pub protocol_version: u32,
+    pub default_model: String,
+    pub default_reasoning: String,
+    pub default_service_tier: String,
+    pub capabilities: Vec<CapabilitySpec>,
+    pub models: Vec<ModelSpec>,
+}
+
+#[derive(Clone, Debug)]
+pub enum HostEvent {
+    Event { name: String, value: Value },
+    Result(Value),
+}
+
+#[derive(Clone, Debug)]
+pub struct HostNotification {
+    pub name: String,
+    pub value: Value,
+}
+
+#[derive(Clone, Debug)]
+pub enum ExecutionEvent {
+    CapabilityStarted {
+        call_id: String,
+        name: String,
+        arguments: Value,
+    },
+    CapabilityCompleted {
+        call_id: String,
+        name: String,
+        duration_ms: u64,
+        error: Option<String>,
+    },
+}
+
+type HostEventResult = Result<HostEvent, String>;
+type PendingCalls = Arc<Mutex<HashMap<String, mpsc::UnboundedSender<HostEventResult>>>>;
+
+struct ExecutionWatch(Arc<AtomicBool>);
+
+impl Drop for ExecutionWatch {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Incoming {
+    Event {
+        id: String,
+        name: String,
+        value: Value,
+    },
+    Response {
+        id: String,
+        result: Value,
+    },
+    Error {
+        id: String,
+        message: String,
+    },
+    Log {
+        message: String,
+    },
+    Notification {
+        name: String,
+        value: Value,
+    },
+}
+
+pub struct PluginHost {
+    stdin: Arc<Mutex<ChildStdin>>,
+    pending: PendingCalls,
+    child: Arc<Mutex<Child>>,
+    registry: Registry,
+    notifications: tokio::sync::broadcast::Sender<HostNotification>,
+}
+
+impl PluginHost {
+    pub async fn start(
+        host_script: &Path,
+        config_path: &Path,
+        cwd: &Path,
+        phi_home: &Path,
+        import_map: &Path,
+        lockfile: &Path,
+    ) -> Result<Arc<Self>> {
+        let deno = find_deno()?;
+        let mut child = Command::new(deno)
+            .arg("run")
+            .arg("-A")
+            .arg("--quiet")
+            .arg(format!("--import-map={}", import_map.display()))
+            .arg(format!("--lock={}", lockfile.display()))
+            .arg(host_script)
+            .arg(config_path)
+            .arg(cwd)
+            .arg(phi_home)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .context("start trusted Deno plugin host")?;
+        let stdin = child
+            .stdin
+            .take()
+            .context("plugin host stdin unavailable")?;
+        let stdout = child
+            .stdout
+            .take()
+            .context("plugin host stdout unavailable")?;
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let (notifications, _) = tokio::sync::broadcast::channel(256);
+        let host = Arc::new(Self {
+            stdin: Arc::new(Mutex::new(stdin)),
+            pending: Arc::clone(&pending),
+            child: Arc::new(Mutex::new(child)),
+            registry: Registry {
+                protocol_version: PROTOCOL_VERSION,
+                default_model: String::new(),
+                default_reasoning: String::new(),
+                default_service_tier: String::new(),
+                capabilities: Vec::new(),
+                models: Vec::new(),
+            },
+            notifications: notifications.clone(),
+        });
+        tokio::spawn(read_messages(stdout, pending, notifications));
+        let registry: Registry = serde_json::from_value(
+            host.request(
+                "initialize",
+                serde_json::json!({
+                    "protocolVersion": PROTOCOL_VERSION
+                }),
+                &CancellationToken::new(),
+            )
+            .await?,
+        )
+        .context("invalid plugin registry")?;
+        if registry.protocol_version != PROTOCOL_VERSION {
+            bail!(
+                "plugin protocol mismatch: core={}, host={}",
+                PROTOCOL_VERSION,
+                registry.protocol_version
+            );
+        }
+        // The host is not shared yet, so initialize a finalized value without unsafe mutation.
+        Ok(Arc::new(Self {
+            stdin: Arc::clone(&host.stdin),
+            pending: Arc::clone(&host.pending),
+            child: Arc::clone(&host.child),
+            registry,
+            notifications: host.notifications.clone(),
+        }))
+    }
+
+    pub fn registry(&self) -> &Registry {
+        &self.registry
+    }
+
+    pub async fn process_id(&self) -> Option<u32> {
+        self.child.lock().await.id()
+    }
+
+    pub fn subscribe_notifications(&self) -> tokio::sync::broadcast::Receiver<HostNotification> {
+        self.notifications.subscribe()
+    }
+
+    pub async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        cancellation: &CancellationToken,
+    ) -> Result<Value> {
+        let mut events = self.request_events(method, params, cancellation).await?;
+        while let Some(event) = events.recv().await {
+            match event.map_err(anyhow::Error::msg)? {
+                HostEvent::Result(value) => return Ok(value),
+                HostEvent::Event { .. } => {}
+            }
+        }
+        bail!("plugin host stopped before returning a response")
+    }
+
+    pub async fn request_events(
+        &self,
+        method: &str,
+        params: Value,
+        cancellation: &CancellationToken,
+    ) -> Result<mpsc::UnboundedReceiver<HostEventResult>> {
+        let id = Uuid::new_v4().to_string();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let watcher_tx = tx.clone();
+        self.pending.lock().await.insert(id.clone(), tx);
+        if let Err(error) = self
+            .write(&serde_json::json!({
+                "type": "request",
+                "version": PROTOCOL_VERSION,
+                "id": id,
+                "method": method,
+                "params": params
+            }))
+            .await
+        {
+            self.pending.lock().await.remove(&id);
+            return Err(error);
+        }
+        let stdin = Arc::clone(&self.stdin);
+        let pending = Arc::clone(&self.pending);
+        let id_for_cancel = id.clone();
+        let cancellation = cancellation.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = cancellation.cancelled() => {
+                    if pending.lock().await.contains_key(&id_for_cancel) {
+                        let line = serde_json::json!({
+                            "type": "cancel",
+                            "version": PROTOCOL_VERSION,
+                            "id": id_for_cancel
+                        });
+                        if let Ok(mut encoded) = serde_json::to_vec(&line) {
+                            encoded.push(b'\n');
+                            let _ = stdin.lock().await.write_all(&encoded).await;
+                        }
+                    }
+                }
+                _ = watcher_tx.closed() => {}
+            }
+        });
+        Ok(rx)
+    }
+
+    async fn write(&self, value: &Value) -> Result<()> {
+        let mut encoded = serde_json::to_vec(value)?;
+        encoded.push(b'\n');
+        self.stdin
+            .lock()
+            .await
+            .write_all(&encoded)
+            .await
+            .context("write plugin host request")
+    }
+
+    pub async fn has_exited(&self) -> Result<bool> {
+        Ok(self.child.lock().await.try_wait()?.is_some())
+    }
+}
+
+fn find_deno() -> Result<PathBuf> {
+    let path = std::env::var_os("PATH")
+        .context("deno is required but PATH is not set; install it with `brew install deno`")?;
+    for directory in std::env::split_paths(&path) {
+        let candidate = directory.join("deno");
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    bail!("deno is required but was not found on PATH; install it with `brew install deno`")
+}
+
+async fn read_messages(
+    stdout: tokio::process::ChildStdout,
+    pending: PendingCalls,
+    notifications: tokio::sync::broadcast::Sender<HostNotification>,
+) {
+    let mut lines = BufReader::new(stdout).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let message = match serde_json::from_str::<Incoming>(&line) {
+            Ok(message) => message,
+            Err(error) => {
+                eprintln!("phi plugin host emitted invalid JSON: {error}");
+                continue;
+            }
+        };
+        match message {
+            Incoming::Event { id, name, value } => {
+                if let Some(tx) = pending.lock().await.get(&id) {
+                    let _ = tx.send(Ok(HostEvent::Event { name, value }));
+                }
+            }
+            Incoming::Response { id, result } => {
+                if let Some(tx) = pending.lock().await.remove(&id) {
+                    let _ = tx.send(Ok(HostEvent::Result(result)));
+                }
+            }
+            Incoming::Error { id, message } => {
+                if let Some(tx) = pending.lock().await.remove(&id) {
+                    let _ = tx.send(Err(message));
+                }
+            }
+            Incoming::Log { message } => eprintln!("[plugin] {message}"),
+            Incoming::Notification { name, value } => {
+                let _ = notifications.send(HostNotification { name, value });
+            }
+        }
+    }
+    let mut pending = pending.lock().await;
+    for (_, tx) in pending.drain() {
+        let _ = tx.send(Err("plugin host exited; the call was not replayed".into()));
+    }
+}
+
+#[derive(Clone)]
+struct Dispatcher {
+    host: Arc<PluginHost>,
+    cancellation: CancellationToken,
+    core_values: Arc<HashMap<String, Value>>,
+    events: Option<mpsc::UnboundedSender<ExecutionEvent>>,
+    next_call_id: Arc<AtomicU64>,
+}
+
+#[deno_core::op2]
+#[serde]
+async fn op_capability_call(
+    state: Rc<std::cell::RefCell<OpState>>,
+    #[string] name: String,
+    #[serde] arguments: serde_json::Value,
+) -> Result<serde_json::Value, deno_error::JsErrorBox> {
+    let dispatcher = state.borrow().borrow::<Dispatcher>().clone();
+    let call_id = format!(
+        "cap-{}",
+        dispatcher.next_call_id.fetch_add(1, Ordering::Relaxed)
+    );
+    let started = Instant::now();
+    if let Some(sender) = &dispatcher.events {
+        let _ = sender.send(ExecutionEvent::CapabilityStarted {
+            call_id: call_id.clone(),
+            name: name.clone(),
+            arguments: arguments.clone(),
+        });
+    }
+    if let Some(value) = dispatcher.core_values.get(&name) {
+        send_capability_completed(&dispatcher, call_id, name, started, None);
+        return Ok(value.clone());
+    }
+    let mut events = match dispatcher
+        .host
+        .request_events(
+            "capability.call",
+            serde_json::json!({
+                "name": name,
+                "arguments": arguments,
+                "context": dispatcher.core_values.get("phi.session")
+            }),
+            &dispatcher.cancellation,
+        )
+        .await
+    {
+        Ok(events) => events,
+        Err(error) => {
+            let message = error.to_string();
+            send_capability_completed(&dispatcher, call_id, name, started, Some(message.clone()));
+            return Err(deno_error::JsErrorBox::generic(message));
+        }
+    };
+    while let Some(event) = events.recv().await {
+        match event {
+            Err(message) => {
+                send_capability_completed(
+                    &dispatcher,
+                    call_id,
+                    name,
+                    started,
+                    Some(message.clone()),
+                );
+                return Err(deno_error::JsErrorBox::generic(message));
+            }
+            Ok(HostEvent::Event { .. }) => {}
+            Ok(HostEvent::Result(value)) => {
+                send_capability_completed(&dispatcher, call_id, name, started, None);
+                return Ok(value);
+            }
+        }
+    }
+    let message = "plugin host stopped before returning a response".to_owned();
+    send_capability_completed(&dispatcher, call_id, name, started, Some(message.clone()));
+    Err(deno_error::JsErrorBox::generic(message))
+}
+
+fn send_capability_completed(
+    dispatcher: &Dispatcher,
+    call_id: String,
+    name: String,
+    started: Instant,
+    error: Option<String>,
+) {
+    if let Some(sender) = &dispatcher.events {
+        let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        let _ = sender.send(ExecutionEvent::CapabilityCompleted {
+            call_id,
+            name,
+            duration_ms,
+            error,
+        });
+    }
+}
+
+deno_core::extension!(
+    phi_execute,
+    ops = [op_capability_call],
+    options = {
+        dispatcher: Dispatcher,
+    },
+    state = |state, options| {
+        state.put(options.dispatcher);
+    }
+);
+
+pub async fn execute(
+    host: Arc<PluginHost>,
+    capabilities: &[CapabilitySpec],
+    core_values: HashMap<String, Value>,
+    code: &str,
+    cancellation: &CancellationToken,
+) -> Result<Value> {
+    execute_with_events(host, capabilities, core_values, code, cancellation, None).await
+}
+
+pub async fn execute_with_events(
+    host: Arc<PluginHost>,
+    capabilities: &[CapabilitySpec],
+    core_values: HashMap<String, Value>,
+    code: &str,
+    cancellation: &CancellationToken,
+    events: Option<mpsc::UnboundedSender<ExecutionEvent>>,
+) -> Result<Value> {
+    let dispatcher = Dispatcher {
+        host: Arc::clone(&host),
+        cancellation: cancellation.clone(),
+        core_values: Arc::new(core_values),
+        events,
+        next_call_id: Arc::new(AtomicU64::new(1)),
+    };
+    let mut runtime = JsRuntime::new(RuntimeOptions {
+        extensions: vec![phi_execute::init(dispatcher)],
+        module_loader: None,
+        startup_snapshot: Some(execution_snapshot()),
+        ..Default::default()
+    });
+    let bootstrap = bootstrap_source(capabilities)?;
+    runtime.execute_script("<phi:bootstrap>", bootstrap)?;
+    let done = Arc::new(AtomicBool::new(false));
+    let cancellation_watch = cancellation.clone();
+    let done_watch = Arc::clone(&done);
+    let isolate_handle = runtime.v8_isolate().thread_safe_handle();
+    std::thread::spawn(move || {
+        while !done_watch.load(Ordering::Acquire) {
+            if cancellation_watch.is_cancelled() {
+                isolate_handle.terminate_execution();
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    });
+    let _execution_watch = ExecutionWatch(Arc::clone(&done));
+    let source = format!(
+        r#"globalThis.__phiResult = (async () => {{
+const result = await (async () => {{
+{code}
+}})();
+const validate = (value, path = "$") => {{
+  if (value === null || typeof value === "string" || typeof value === "boolean") return value;
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (Array.isArray(value)) return value.map((item, index) => validate(item, `${{path}}[${{index}}]`));
+  if (typeof value === "object") {{
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype !== Object.prototype && prototype !== null) {{
+      throw new TypeError(`${{path}} is not a plain JSON object`);
+    }}
+    if (Reflect.ownKeys(value).some(key => typeof key === "symbol")) {{
+      throw new TypeError(`${{path}} has a symbol key`);
+    }}
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, validate(item, `${{path}}.${{key}}`)]));
+  }}
+  throw new TypeError(`${{path}} is not JSON-compatible`);
+}};
+return validate(result);
+}})();"#
+    );
+    if let Err(error) = runtime.execute_script("<phi:execute>", source) {
+        return Err(error.into());
+    }
+    let evaluation = runtime.execute_script("<phi:result>", "globalThis.__phiResult")?;
+    let resolve = runtime.resolve(evaluation);
+    let value = runtime
+        .with_event_loop_promise(resolve, Default::default())
+        .await
+        .context("execute JavaScript")?;
+    if cancellation.is_cancelled() {
+        bail!("cancelled");
+    }
+    deno_core::scope!(scope, runtime);
+    let value = v8::Local::new(scope, value);
+    serde_v8::from_v8(scope, value).context(
+        "execute must return a JSON-compatible value (no undefined, functions, symbols, or cycles)",
+    )
+}
+
+fn execution_snapshot() -> &'static [u8] {
+    static SNAPSHOT: std::sync::OnceLock<&'static [u8]> = std::sync::OnceLock::new();
+    SNAPSHOT.get_or_init(|| {
+        let runtime = JsRuntimeForSnapshot::new(RuntimeOptions::default());
+        Box::leak(runtime.snapshot())
+    })
+}
+
+fn bootstrap_source(capabilities: &[CapabilitySpec]) -> Result<String> {
+    let mut namespaces: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
+    for capability in capabilities {
+        let Some((namespace, method)) = capability.name.split_once('.') else {
+            bail!("capability name must be namespaced: {}", capability.name);
+        };
+        if namespace.is_empty() || method.is_empty() || method.contains('.') {
+            bail!("invalid capability name: {}", capability.name);
+        }
+        namespaces
+            .entry(namespace)
+            .or_default()
+            .push((method, capability.name.as_str()));
+    }
+    let mut source = String::from("((call) => {\n");
+    for (namespace, methods) in namespaces {
+        source.push_str("{\nconst ns = Object.create(null);\n");
+        for (method, name) in methods {
+            source.push_str(&format!(
+                "Object.defineProperty(ns, {}, {{value: (arguments_ = {{}}) => call({}, arguments_), enumerable: true}});\n",
+                serde_json::to_string(method)?,
+                serde_json::to_string(name)?,
+            ));
+        }
+        source.push_str(&format!(
+            "Object.freeze(ns); Object.defineProperty(globalThis, {}, {{value: ns, enumerable: true}});\n",
+            serde_json::to_string(namespace)?,
+        ));
+        source.push_str("}\n");
+    }
+    source.push_str("})(globalThis.Deno.core.ops.op_capability_call);\ndelete globalThis.Deno;");
+    Ok(source)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn host(cwd: &Path) -> (tempfile::TempDir, Arc<PluginHost>) {
+        let state = tempfile::tempdir().unwrap();
+        let import_map = state.path().join("import_map.json");
+        std::fs::write(&import_map, r#"{"imports":{}}"#).unwrap();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let host = PluginHost::start(
+            &root.join("js/host.js"),
+            &root.join("config.js"),
+            cwd,
+            state.path(),
+            &import_map,
+            &state.path().join("deno.lock"),
+        )
+        .await
+        .unwrap();
+        (state, host)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn isolates_compose_capabilities_and_reject_ambient_access() {
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::write(cwd.path().join("one.txt"), "one").unwrap();
+        std::fs::write(cwd.path().join("two.txt"), "two").unwrap();
+        let absolute = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(absolute.path(), "absolute").unwrap();
+        let (_state, host) = host(cwd.path()).await;
+        let cancellation = CancellationToken::new();
+        let capabilities = host.registry().capabilities.clone();
+
+        let source = format!(
+            r#"
+const values = await Promise.all([
+  files.read({{path: "one.txt"}}),
+  files.read({{path: "two.txt"}}),
+  files.read({{path: {absolute}}}),
+  process.exec({{command: "pwd"}}),
+]);
+return {{
+  contents: values.slice(0, 3).map(value => value.content),
+  cwd: values[3].stdout.trim(),
+  deno: typeof Deno,
+  fetch: typeof fetch,
+  processKeys: Object.keys(process),
+  processEnv: typeof process.env,
+  processCwd: typeof process.cwd,
+}};
+"#,
+            absolute = serde_json::to_string(absolute.path()).unwrap(),
+        );
+        let value = execute(
+            Arc::clone(&host),
+            &capabilities,
+            HashMap::new(),
+            &source,
+            &cancellation,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            value["contents"],
+            serde_json::json!(["one", "two", "absolute"])
+        );
+        assert_eq!(
+            value["cwd"],
+            cwd.path().canonicalize().unwrap().display().to_string()
+        );
+        assert_eq!(value["deno"], "undefined");
+        assert_eq!(value["fetch"], "undefined");
+        assert_eq!(
+            value["processKeys"],
+            serde_json::json!(["exec", "poll", "kill"])
+        );
+        assert_eq!(value["processEnv"], "undefined");
+        assert_eq!(value["processCwd"], "undefined");
+
+        let patched = execute(
+            Arc::clone(&host),
+            &capabilities,
+            HashMap::new(),
+            r#"return await patch.apply({patch: "*** Begin Patch\n*** Update File: one.txt\n@@\n-one\n+changed\n*** End Patch\n"});"#,
+            &cancellation,
+        )
+        .await
+        .unwrap();
+        assert_eq!(patched["files"][0]["operation"], "update");
+        assert_eq!(
+            std::fs::read_to_string(cwd.path().join("one.txt")).unwrap(),
+            "changed\n"
+        );
+
+        let error = execute(
+            Arc::clone(&host),
+            &capabilities,
+            HashMap::new(),
+            "return () => 1;",
+            &cancellation,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("JSON-compatible"));
+        assert!(
+            execute(
+                Arc::clone(&host),
+                &capabilities,
+                HashMap::new(),
+                "this is not valid JavaScript",
+                &cancellation,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            execute(
+                Arc::clone(&host),
+                &capabilities,
+                HashMap::new(),
+                r#"return await import("file:///tmp/no.js");"#,
+                &cancellation,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            execute(
+                Arc::clone(&host),
+                &capabilities,
+                HashMap::new(),
+                r#"return await files.read({path: "missing.txt"});"#,
+                &cancellation,
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn capability_events_start_immediately_and_report_failures() {
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::write(cwd.path().join("one.txt"), "one").unwrap();
+        let (_state, host) = host(cwd.path()).await;
+        let capabilities = host.registry().capabilities.clone();
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let value = execute_with_events(
+            host,
+            &capabilities,
+            HashMap::new(),
+            r#"
+const results = await Promise.allSettled([
+  files.read({path: "one.txt"}),
+  files.read({path: "missing.txt"}),
+]);
+return results.map(result => result.status);
+"#,
+            &CancellationToken::new(),
+            Some(events_tx),
+        )
+        .await
+        .unwrap();
+        assert_eq!(value, serde_json::json!(["fulfilled", "rejected"]));
+
+        let mut events = Vec::new();
+        while let Ok(event) = events_rx.try_recv() {
+            events.push(event);
+        }
+        let started = events
+            .iter()
+            .filter_map(|event| match event {
+                ExecutionEvent::CapabilityStarted { call_id, name, .. } => {
+                    Some((call_id.as_str(), name.as_str()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(started, [("cap-1", "files.read"), ("cap-2", "files.read")]);
+        let completed = events
+            .iter()
+            .filter_map(|event| match event {
+                ExecutionEvent::CapabilityCompleted { call_id, error, .. } => {
+                    Some((call_id.as_str(), error.is_some()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(completed.contains(&("cap-1", false)));
+        assert!(completed.contains(&("cap-2", true)));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancellation_terminates_an_infinite_loop() {
+        let cwd = tempfile::tempdir().unwrap();
+        let (_state, host) = host(cwd.path()).await;
+        let capabilities = host.registry().capabilities.clone();
+        let cancellation = CancellationToken::new();
+        let cancel = cancellation.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            cancel.cancel();
+        });
+        let error = execute(
+            host,
+            &capabilities,
+            HashMap::new(),
+            "while (true) {}",
+            &cancellation,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("cancel") || cancellation.is_cancelled());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn host_exit_fails_in_flight_calls_then_a_fresh_host_can_start() {
+        let cwd = tempfile::tempdir().unwrap();
+        let (_state, crashed_host) = host(cwd.path()).await;
+        let cancellation = CancellationToken::new();
+        let mut events = crashed_host
+            .request_events(
+                "capability.call",
+                serde_json::json!({
+                    "name": "process.exec",
+                    "arguments": { "command": "sleep 10" }
+                }),
+                &cancellation,
+            )
+            .await
+            .unwrap();
+        crashed_host.child.lock().await.kill().await.unwrap();
+        let error = events
+            .recv()
+            .await
+            .expect("in-flight call should be failed")
+            .unwrap_err();
+        assert!(error.contains("not replayed"));
+        let (_new_state, new_host) = host(cwd.path()).await;
+        assert!(!new_host.registry().capabilities.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancellation_aborts_a_pending_host_call() {
+        let cwd = tempfile::tempdir().unwrap();
+        let (_state, host) = host(cwd.path()).await;
+        let cancellation = CancellationToken::new();
+        let mut events = host
+            .request_events(
+                "capability.call",
+                serde_json::json!({
+                    "name": "process.exec",
+                    "arguments": { "command": "sleep 10" }
+                }),
+                &cancellation,
+            )
+            .await
+            .unwrap();
+        cancellation.cancel();
+        let error = events
+            .recv()
+            .await
+            .expect("cancelled call should return an error")
+            .unwrap_err();
+        assert!(error.to_lowercase().contains("abort"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn background_processes_stream_notifications_and_incremental_output() {
+        let cwd = tempfile::tempdir().unwrap();
+        let (_state, host) = host(cwd.path()).await;
+        let mut notifications = host.subscribe_notifications();
+        let cancellation = CancellationToken::new();
+        let started = host
+            .request(
+                "capability.call",
+                serde_json::json!({
+                    "name": "process.exec",
+                    "arguments": {
+                        "command": "printf first; sleep 0.05; printf second",
+                        "backgroundAfterMs": 0
+                    },
+                    "context": { "id": "session-test" }
+                }),
+                &cancellation,
+            )
+            .await
+            .unwrap();
+        assert_eq!(started["status"], "running");
+        let job_id = started["jobId"].as_str().unwrap();
+        let backgrounded = notifications.recv().await.unwrap();
+        assert_eq!(backgrounded.name, "process.backgrounded");
+        assert_eq!(backgrounded.value["sessionId"], "session-test");
+        let completed = notifications.recv().await.unwrap();
+        assert_eq!(completed.name, "process.completed");
+        assert_eq!(completed.value["jobId"], job_id);
+
+        let polled = host
+            .request(
+                "capability.call",
+                serde_json::json!({
+                    "name": "process.poll",
+                    "arguments": {
+                        "jobId": job_id,
+                        "cursor": started["cursor"]
+                    },
+                    "context": { "id": "session-test" }
+                }),
+                &cancellation,
+            )
+            .await
+            .unwrap();
+        assert_eq!(polled["status"], "completed");
+        assert_eq!(polled["stdout"], "firstsecond");
+        assert_eq!(polled["exitCode"], 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reload_rebuilds_the_registry_from_current_config() {
+        let cwd = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let import_map = state.path().join("import_map.json");
+        std::fs::write(&import_map, r#"{"imports":{}}"#).unwrap();
+        let config = state.path().join("config.js");
+        let openai = serde_json::to_string(&format!(
+            "file://{}",
+            root.join("plugins/openai/plugin.js").display()
+        ))
+        .unwrap();
+        let files = serde_json::to_string(&format!(
+            "file://{}",
+            root.join("plugins/files/plugin.js").display()
+        ))
+        .unwrap();
+        let process = serde_json::to_string(&format!(
+            "file://{}",
+            root.join("plugins/process/plugin.js").display()
+        ))
+        .unwrap();
+        std::fs::write(
+            &config,
+            format!(
+                "import openai from {openai}; import files from {files}; \
+                 export default {{plugins:[openai(), files()]}};"
+            ),
+        )
+        .unwrap();
+        let host = PluginHost::start(
+            &root.join("js/host.js"),
+            &config,
+            cwd.path(),
+            state.path(),
+            &import_map,
+            &state.path().join("deno.lock"),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !host
+                .registry()
+                .capabilities
+                .iter()
+                .any(|capability| capability.name == "process.exec")
+        );
+        std::fs::write(
+            &config,
+            format!(
+                "import openai from {openai}; import files from {files}; \
+                 import process from {process}; \
+                 export default {{plugins:[openai(), files(), process()]}};"
+            ),
+        )
+        .unwrap();
+        let registry: Registry = serde_json::from_value(
+            host.request("reload", serde_json::json!({}), &CancellationToken::new())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            registry
+                .capabilities
+                .iter()
+                .any(|capability| capability.name == "process.exec")
+        );
+    }
+}

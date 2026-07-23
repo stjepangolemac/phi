@@ -1,43 +1,41 @@
 # Operations
 
-## Inspect
+## Inspect and validate
 
 ```sh
 phi status
 phi --json status
 phi doctor
 phi check-config
-phi update-plugins
 ```
 
-`status` reports the resolved composition and active `config.scm`. `doctor` checks installation health. `check-config` validates and smoke-replays the live configuration.
+`doctor` verifies the active JS config handshake and Deno installation. `check-config` starts the trusted host, loads every configured plugin, validates the registry, and exits. Missing Deno errors include `brew install deno`.
 
-Phi checks official and installed plugin sources on startup. Run `/update-plugins` in the TUI or `phi update-plugins` in the shell when an update notice appears, then `/reload` to adopt updated plugin code and skills in the current conversation. Existing sessions continue reading their pinned skill resources until reloaded.
+Use `--cwd PATH` to change the starting directory and `--config PATH` to select a non-default JS configuration. No workspace file is loaded implicitly.
 
-Run `/keys` in the TUI to see composer editing, history, scrolling, queueing, cancellation, picker, and approval controls. The same view exposes detailed input, cached-input, cache-write, and output token counters without expanding the normal status line. Ctrl+C cancels an active agent turn, quits when idle, and visibly reports when a running slash command cannot be cancelled.
+## Run
 
-Direct file reads and edits normally allow the workspace and Phi home. Writes still require approval. `phi --yolo` removes approval and filesystem boundaries.
+```sh
+phi
+phi run "prompt"
+phi resume SESSION_ID "prompt"
+phi rpc
+```
 
-## Process output
+TUI commands are `/new`, `/model MODEL [REASONING] [SERVICE_TIER]`, `/reasoning LEVEL`, `/service-tier TIER`, and `/reload`. The picker supplies all three model settings together. Background processes are managed by the agent through `process.exec`, `process.poll`, and `process.kill`; completion wakes a waiting session. There is no approval mode, manual compaction, workflow, PTY, or skill command.
 
-One-shot process execution retains at most 64 KiB separately for stdout and stderr. Short output is unchanged; longer output preserves equally sized head and tail sections around an explicit `... output truncated ...` marker and sets the corresponding `stdout_truncated` or `stderr_truncated` result flag. This keeps both startup context and trailing compiler or test failures visible while bounding tool-result size. Managed background-process collection has its own bounded buffer and reports dropped output through the same truncation flags.
+During a turn, configured capability calls appear immediately beneath a live `Working` block. Concurrent calls stay in start order and update in place with status and duration. Completed action lists are restored from session state; intermediate capability results are not shown.
 
-## Runtime observability
+Ctrl+C externally cancels an active turn. Cancellation terminates infinite generated JavaScript and aborts pending provider/capability operations. A plugin must pass its supplied `signal` to fetches, commands, and other cancellable work.
 
-Runtime logging is explicitly opt-in:
+## Observability
 
 ```sh
 PHI_LOG=~/.phi/phi.jsonl phi
 PHI_LOG=~/.phi/phi.jsonl PHI_RUNTIME_EVENTS=1 phi
 ```
 
-`PHI_LOG` accepts an append-only file path or `-` for stdout. Each JSONL record carries a timestamp, event name, level, run correlation ID, and available session/task/call identifiers. High-value HTTP, process, policy, tool, session-write, workflow, cancellation, and failure boundaries are logged without request bodies, headers, secrets, encrypted reasoning, unrestricted arguments, process output, or conversation/model payloads. `PHI_RUNTIME_EVENTS=1` writes the separately sanitized frontend event sequence to the active session's `runtime.jsonl`.
-
-Failure is explicit and storage-safe: sink initialization errors fail CLI startup; later sink or runtime-event tee write errors disable observability and emit one stderr diagnostic while normal session `events.jsonl` and `state.json` persistence continues. Avoid `PHI_LOG=-` when stdout is a JSON or RPC protocol channel.
-
-## Reconfigure
-
-Edit the `config.scm` path reported by `phi --json status`. Keep all plugin, provider, model, tool, prompt, compaction, and agent behavior configuration there; do not edit installed plugin files.
+`PHI_LOG` accepts an append-only path or `-`. Runtime-event teeing writes sanitized delivery-order events to the active session's `runtime.jsonl`. Headers, secrets, arguments, results, process output, and conversation/provider payloads are redacted or represented by byte counts. Avoid `PHI_LOG=-` with JSON or RPC stdout.
 
 ## Verify changes
 
@@ -47,8 +45,7 @@ cargo fmt --all
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo install --path crates/phi-cli --force
+phi run "Read two files concurrently and return one compact result."
 ```
 
-Run `/reload`, or call `reload_config` from the agent, after changing `config.scm` or `config.json`. Reload validates the live composition before replacing the current session snapshot. If validation fails, the previous composition remains active. Skills are discovered for each turn.
-
-Keep `README.md` and this skill current when changing configuration paths, CLI commands, extension contracts, or source precedence.
+Update `README.md` and this skill whenever paths, commands, plugin/RPC contracts, or source rules change.

@@ -10,12 +10,10 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 crossterm.workspace = true
-diffy.workspace = true
 futures-util.workspace = true
 phi-runtime = { path = "../phi-runtime" }
 ratatui.workspace = true
 serde_json.workspace = true
-syntect.workspace = true
 throbber-widgets-tui = "0.11.1"
 tokio.workspace = true
 tui-markdown = "0.3.8"

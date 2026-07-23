@@ -1,7 +1,7 @@
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
-    path::{Path, PathBuf},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    collections::{HashMap, VecDeque},
+    path::PathBuf,
+    time::{Duration, Instant},
 };
 
 use anyhow::Result;
@@ -13,7 +13,7 @@ use crossterm::event::{
 use futures_util::{FutureExt, StreamExt, future::pending};
 use phi_runtime::{
     CommandAction, CommandCatalog, CommandExecution, CommandInvocation, Handle, RunOptions,
-    RuntimeCommand, RuntimeEvent,
+    RuntimeEvent,
 };
 use ratatui::{
     Frame,
@@ -26,7 +26,6 @@ use throbber_widgets_tui::{BRAILLE_SIX, Throbber, ThrobberState};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 mod composer;
-mod diff_render;
 
 use composer::Composer;
 
@@ -89,11 +88,6 @@ struct PickerItem {
     value: String,
 }
 
-struct ApprovalPrompt {
-    name: String,
-    detail: String,
-}
-
 struct App {
     options: RunOptions,
     catalog: CommandCatalog,
@@ -108,7 +102,6 @@ struct App {
     handle: Option<Handle>,
     command_task: Option<tokio::task::JoinHandle<Result<CommandExecution>>>,
     picker: Option<Picker>,
-    approval: Option<ApprovalPrompt>,
     status: String,
     estimated_tokens: Option<u64>,
     token_budget: Option<u64>,
@@ -120,11 +113,10 @@ struct App {
     turn_started: Option<Instant>,
     compaction_started: Option<Instant>,
     throbber_state: ThrobberState,
-    context_jobs: BTreeMap<String, String>,
     tool_started: HashMap<String, (String, Instant)>,
     tool_blocks: HashMap<String, usize>,
-    workflow_names: HashMap<String, String>,
-    shell_streams: HashMap<String, ShellStream>,
+    action_groups: HashMap<String, ActionGroup>,
+    background_jobs: HashMap<String, BackgroundJob>,
     final_response_rendered: bool,
     command_filter: Option<String>,
     command_selected: usize,
@@ -146,16 +138,29 @@ struct App {
     quit: bool,
 }
 
-struct ShellStream {
-    heading: String,
-    output: String,
-}
-
 struct RenderedTranscriptBlock {
     width: usize,
     kind: TranscriptBlockKind,
     previous_kind: Option<TranscriptBlockKind>,
     lines: Vec<Line<'static>>,
+}
+
+struct ActionGroup {
+    started: Instant,
+    actions: Vec<ActionTrace>,
+}
+
+struct ActionTrace {
+    call_id: String,
+    label: String,
+    started: Instant,
+    duration_ms: Option<u64>,
+    error: Option<String>,
+}
+
+struct BackgroundJob {
+    command: String,
+    block: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -165,14 +170,12 @@ enum TranscriptBlockKind {
     Commentary,
     Reasoning,
     Tool,
-    Patch,
+    Actions,
     Note,
     Error,
-    ProcessOutput,
     ResponseStart,
     TurnEnd,
     CompactionEnd,
-    TurnWorking,
     Activity,
 }
 
@@ -184,13 +187,11 @@ impl TranscriptBlockKind {
             "commentary" => Self::Commentary,
             "reasoning_summary" => Self::Reasoning,
             "tool" => Self::Tool,
-            "patch" => Self::Patch,
+            "actions" => Self::Actions,
             "error" => Self::Error,
-            "processes" => Self::ProcessOutput,
             "response_start" => Self::ResponseStart,
             "turn_end" => Self::TurnEnd,
             "compaction_end" => Self::CompactionEnd,
-            "turn_working" => Self::TurnWorking,
             _ => Self::Note,
         }
     }
@@ -230,7 +231,6 @@ impl App {
             handle: None,
             command_task: None,
             picker: None,
-            approval: None,
             status: "ready".into(),
             estimated_tokens: token_budget.map(|_| 0),
             token_budget,
@@ -242,11 +242,10 @@ impl App {
             turn_started: None,
             compaction_started: None,
             throbber_state: ThrobberState::default(),
-            context_jobs: BTreeMap::new(),
             tool_started: HashMap::new(),
             tool_blocks: HashMap::new(),
-            workflow_names: HashMap::new(),
-            shell_streams: HashMap::new(),
+            action_groups: HashMap::new(),
+            background_jobs: HashMap::new(),
             final_response_rendered: false,
             command_filter: None,
             command_selected: 0,
@@ -274,19 +273,6 @@ impl App {
         self.transcript_cache.push(None);
     }
 
-    fn refresh_context_job_status(&mut self) {
-        if let Some((job_id, status)) = self.context_jobs.first_key_value() {
-            let others = self.context_jobs.len() - 1;
-            self.status = if others == 0 {
-                format!("context {job_id} {status}")
-            } else {
-                format!("context {job_id} {status} (+{others})")
-            };
-        } else {
-            self.status = "working".into();
-        }
-    }
-
     fn transcript_changed(&mut self, index: usize) {
         if let Some(cache) = self.transcript_cache.get_mut(index) {
             *cache = None;
@@ -299,8 +285,26 @@ impl App {
     }
 
     fn on_tick(&mut self) {
-        if self.turn_started.is_some() && self.status != "searching" {
+        if self.turn_started.is_some() {
             self.throbber_state.calc_next();
+        }
+        let executions = self.action_groups.keys().cloned().collect::<Vec<_>>();
+        for execution_id in executions {
+            self.refresh_action_group(&execution_id, false, None);
+        }
+    }
+
+    fn refresh_action_group(&mut self, execution_id: &str, completed: bool, failure: Option<&str>) {
+        let Some(group) = self.action_groups.get(execution_id) else {
+            return;
+        };
+        let Some(index) = self.tool_blocks.get(execution_id).copied() else {
+            return;
+        };
+        let content = action_group_content(group, completed, failure);
+        if let Some((_, transcript)) = self.transcript.get_mut(index) {
+            *transcript = content;
+            self.transcript_changed(index);
         }
     }
 
@@ -328,8 +332,6 @@ impl App {
                     self.push_transcript("note", self.keybinding_help());
                 }
                 "keys" => self.push_transcript("error", "usage: /keys"),
-                "compact" if invocation.arguments.is_empty() => self.start_compaction(),
-                "compact" => self.push_transcript("error", "usage: /compact"),
                 "model" if invocation.arguments.is_empty() => self.open_model_picker(),
                 _ => self.start_command(invocation),
             }
@@ -467,8 +469,7 @@ impl App {
 • **Scroll:** `Shift+Up/Down`, `PageUp/PageDown`, or mouse wheel.\n\
 • **Commands:** type `/`, then use `Up/Down` and `Enter`.\n\
 • **Cancel:** `Ctrl+C` cancels an active turn; `Esc` removes queued input before cancelling the turn. `Ctrl+C` quits when idle.\n\
-• **Picker:** `Up/Down`, `Enter` to select, `Esc` to cancel.\n\
-• **Approval:** `y` allows once; `n` or `Esc` denies.\n\n\
+• **Picker:** `Up/Down`, `Enter` to select, `Esc` to cancel.\n\n\
 ## Token details\n\n\
 • Context: {context}\n\
 • Input: {}\n\
@@ -490,19 +491,14 @@ impl App {
         self.status = "command".into();
     }
 
-    fn start_compaction(&mut self) {
-        self.handle = Some(phi_runtime::compact(self.options.clone()));
-        self.turn_started = Some(Instant::now());
-        self.final_response_rendered = false;
-        self.status = "compacting".into();
-    }
-
     fn on_command(&mut self, result: Result<CommandExecution>) {
         match result {
             Ok(execution) => {
                 self.session_id = Some(execution.session_id);
                 self.options.session_id = self.session_id.clone();
+                let models = std::mem::take(&mut self.catalog.models);
                 self.catalog = execution.catalog;
+                self.catalog.models = models;
                 self.token_budget = selected_context_window(&self.catalog);
                 if execution.action == CommandAction::NewSession {
                     self.reset_chat_state();
@@ -521,7 +517,6 @@ impl App {
         self.current_model.clear();
         self.current_model_changed();
         self.current_reasoning_summary = None;
-        self.approval = None;
         self.estimated_tokens = self.token_budget.map(|_| 0);
         self.input_tokens = None;
         self.cached_tokens = None;
@@ -532,7 +527,8 @@ impl App {
         self.compaction_started = None;
         self.tool_started.clear();
         self.tool_blocks.clear();
-        self.shell_streams.clear();
+        self.action_groups.clear();
+        self.background_jobs.clear();
         self.final_response_rendered = false;
         self.command_filter = None;
         self.command_selected = 0;
@@ -654,10 +650,7 @@ impl App {
     }
 
     fn finish_model_picker(&mut self, model: String, reasoning: String, tier: String) {
-        self.start_command(CommandInvocation {
-            name: "model".into(),
-            arguments: format!("{model} {reasoning} {tier}"),
-        });
+        self.start_command(model_selection_invocation(model, reasoning, tier));
     }
 
     fn on_runtime(&mut self, event: RuntimeEvent) {
@@ -733,29 +726,14 @@ impl App {
                     self.compaction_started = Some(Instant::now());
                     self.status = "compacting".into();
                 }
-                "searching" => {
-                    self.flush_model();
-                    self.status = activity;
-                }
                 "working" => {
-                    if self.context_jobs.is_empty() {
-                        self.status = activity;
-                    } else {
-                        self.refresh_context_job_status();
+                    if self.turn_started.is_none() {
+                        self.turn_started = Some(Instant::now());
                     }
+                    self.status = activity;
                 }
                 _ => {}
             },
-            RuntimeEvent::ContextCompactionStatus { job_id, status } => {
-                if matches!(status.as_str(), "queued" | "running") {
-                    self.context_jobs.insert(job_id, status);
-                } else {
-                    self.context_jobs.remove(&job_id);
-                    self.push_transcript("note", format!("Context compaction {job_id}: {status}"));
-                }
-                self.refresh_context_job_status();
-            }
-            RuntimeEvent::ToolRouteSelected { .. } => {}
             RuntimeEvent::ModelDelta { content } => {
                 self.current_commentary = None;
                 self.current_reasoning_summary = None;
@@ -801,175 +779,56 @@ impl App {
             RuntimeEvent::ToolStarted {
                 call_id,
                 name,
-                arguments,
+                arguments: _,
             } => {
                 self.current_commentary = None;
                 self.current_reasoning_summary = None;
                 self.flush_model();
                 self.tool_started
                     .insert(call_id.clone(), (name.clone(), Instant::now()));
-                if name == "web_search" {
-                    self.status = "searching".into();
-                }
-                let content = match name.as_str() {
-                    "exec_command" => format!("Ran `{}`", display_command(&arguments)),
-                    "write_stdin" => "Checked background process".into(),
-                    "list_processes" => "Checking background processes".into(),
-                    "terminate_process" => "Stopping background process".into(),
-                    "read_file" => read_file_label(
-                        &self.options.workspace,
-                        arguments["path"].as_str().unwrap_or("file"),
-                    ),
-                    "web_search" => "Searching the web".into(),
-                    "patch" => "Applying patch".into(),
-                    "reload_config" => "Reloading configuration".into(),
-                    "Workflow" => format!(
-                        "Starting workflow `{}`",
-                        arguments["name"].as_str().unwrap_or("unknown")
-                    ),
-                    "TaskOutput" => {
-                        workflow_action_label("Checking", &arguments, &self.workflow_names)
+                let (role, content) = match name.as_str() {
+                    "execute" => {
+                        self.action_groups.insert(
+                            call_id.clone(),
+                            ActionGroup {
+                                started: Instant::now(),
+                                actions: Vec::new(),
+                            },
+                        );
+                        ("actions", "Working".into())
                     }
-                    "TaskStop" => {
-                        workflow_action_label("Stopping", &arguments, &self.workflow_names)
-                    }
-                    _ => format!("Ran `{name}`"),
+                    _ => ("tool", format!("Ran `{name}`")),
                 };
-                if matches!(name.as_str(), "exec_command" | "write_stdin") {
-                    self.shell_streams.insert(
-                        call_id.clone(),
-                        ShellStream {
-                            heading: content.clone(),
-                            output: String::new(),
-                        },
-                    );
-                }
                 let block = self.transcript.len();
-                self.push_transcript("tool", content);
+                self.push_transcript(role, content);
                 self.tool_blocks.insert(call_id, block);
             }
-            RuntimeEvent::ToolOutput {
-                call_id,
-                name,
-                content,
-            } => {
-                if matches!(name.as_str(), "exec_command" | "write_stdin") {
-                    let rendered = self.shell_streams.get_mut(&call_id).map(|stream| {
-                        stream.output.push_str(&content);
-                        format!(
-                            "{}\n\n{}",
-                            stream.heading,
-                            compact_shell_output(&stream.output)
-                        )
-                    });
-                    if let Some(rendered) = rendered
-                        && let Some(index) = self.tool_blocks.get(&call_id).copied()
-                        && let Some((_, block)) = self.transcript.get_mut(index)
-                    {
-                        *block = rendered;
-                        self.transcript_changed(index);
-                    }
-                }
-            }
+            RuntimeEvent::ToolOutput { .. } => {}
             RuntimeEvent::ToolCompleted {
                 call_id,
                 name,
                 result,
             } => {
-                if name == "Workflow"
-                    && let (Some(task_id), Some(workflow)) =
-                        (result["task_id"].as_str(), result["workflow"].as_str())
-                {
-                    self.workflow_names
-                        .insert(task_id.to_owned(), workflow.to_owned());
-                }
                 let elapsed = self
                     .tool_started
                     .remove(&call_id)
                     .filter(|(started_name, _)| started_name == &name)
                     .map_or(Duration::ZERO, |(_, started)| started.elapsed());
                 let block = self.tool_blocks.remove(&call_id);
-                let streamed = self
-                    .shell_streams
-                    .remove(&call_id)
-                    .is_some_and(|stream| !stream.output.is_empty());
                 if let Some(index) = block
-                    && let Some((role, content)) = self.transcript.get_mut(index)
+                    && let Some((_, content)) = self.transcript.get_mut(index)
                 {
-                    if name == "web_search" {
-                        let action = &result["action"];
-                        let sources = result
-                            .pointer("/action/sources")
-                            .and_then(serde_json::Value::as_array)
-                            .map(Vec::len)
-                            .unwrap_or_default();
-                        let completed = match action["type"].as_str() {
-                            Some("open_page") => action["url"]
-                                .as_str()
-                                .map(url_host)
-                                .filter(|host| !host.is_empty())
-                                .map_or_else(
-                                    || "Opened a page".into(),
-                                    |host| format!("Opened {host}"),
-                                ),
-                            _ => "Searched the web".into(),
-                        };
-                        *content = format!("{completed} · {}", human_duration(elapsed));
-                        if sources > 0 {
-                            content.push_str(&format!("\n\n{sources} sources"));
-                        }
-                        self.status = "working".into();
-                    } else if name == "patch" {
-                        *role = "patch".into();
-                        *content = patch_result(&result, elapsed);
-                    } else if matches!(name.as_str(), "exec_command" | "write_stdin") {
-                        let result_text = shell_result(&result);
-                        if !result_text.is_empty() && (!streamed || result.get("error").is_some()) {
-                            content.push_str("\n\n");
-                            content.push_str(&result_text);
-                        }
-                        if result["session_id"].as_u64().is_some() {
-                            content.push_str(if name == "write_stdin" {
-                                "\n\nStill running"
+                    if name == "execute" {
+                        let failure = result["error"].as_str();
+                        if let Some(group) = self.action_groups.remove(&call_id) {
+                            *content = action_group_content(&group, true, failure);
+                        } else {
+                            *content = if let Some(error) = failure {
+                                format!("Failed · {}\n× {error}", human_duration(elapsed))
                             } else {
-                                "\n\nProcess running"
-                            });
-                        } else if name == "write_stdin" && result["exit_code"].is_number() {
-                            content.push_str("\n\nFinished");
-                        } else if let Some(exit_code) = result["exit_code"].as_i64()
-                            && exit_code != 0
-                        {
-                            content.push_str(&format!("\n\nExited with code {exit_code}"));
+                                format!("Completed · {}", human_duration(elapsed))
+                            };
                         }
-                    } else if name == "list_processes" {
-                        *content = process_tool_result(&result, elapsed);
-                    } else if name == "terminate_process" {
-                        if let Some(error) = result["error"].as_str() {
-                            *content = format!("Failed to stop background process\n\n{error}");
-                        } else if result["status"] == "exited" {
-                            *content = format!(
-                                "Background process already finished · {}",
-                                human_duration(elapsed)
-                            );
-                        } else {
-                            *content = format!(
-                                "Stopped background process · {}\n\n{}",
-                                human_duration(elapsed),
-                                result["signal"].as_str().unwrap_or("terminated")
-                            );
-                        }
-                    } else if name == "reload_config" {
-                        if let Some(error) = result["error"].as_str() {
-                            *content = format!("Failed to reload configuration\n\n{error}");
-                        } else {
-                            *content = format!(
-                                "Reloaded configuration · {} models · {} commands",
-                                result["models"].as_u64().unwrap_or_default(),
-                                result["commands"].as_u64().unwrap_or_default()
-                            );
-                        }
-                    } else if matches!(name.as_str(), "Workflow" | "TaskOutput" | "TaskStop") {
-                        *content = workflow_tool_result(&name, &result, elapsed);
                     } else {
                         let result = tool_result(&result);
                         if !result.is_empty() {
@@ -980,8 +839,77 @@ impl App {
                     self.transcript_changed(index);
                 }
             }
-            RuntimeEvent::ApprovalRequested { name, detail } => {
-                self.approval = Some(ApprovalPrompt { name, detail });
+            RuntimeEvent::CapabilityStarted {
+                execution_id,
+                call_id,
+                name: _,
+                label,
+            } => {
+                if let Some(group) = self.action_groups.get_mut(&execution_id) {
+                    group.actions.push(ActionTrace {
+                        call_id,
+                        label,
+                        started: Instant::now(),
+                        duration_ms: None,
+                        error: None,
+                    });
+                    self.refresh_action_group(&execution_id, false, None);
+                }
+            }
+            RuntimeEvent::CapabilityCompleted {
+                execution_id,
+                call_id,
+                name: _,
+                duration_ms,
+                error,
+            } => {
+                if let Some(group) = self.action_groups.get_mut(&execution_id)
+                    && let Some(action) = group
+                        .actions
+                        .iter_mut()
+                        .find(|action| action.call_id == call_id)
+                {
+                    action.duration_ms = Some(duration_ms);
+                    action.error = error;
+                    self.refresh_action_group(&execution_id, false, None);
+                }
+            }
+            RuntimeEvent::BackgroundStarted { job_id, command } => {
+                let block = self.transcript.len();
+                self.push_transcript(
+                    "tool",
+                    format!(
+                        "Background job {}\n\nRunning · {command}",
+                        short_job_id(&job_id)
+                    ),
+                );
+                self.background_jobs
+                    .insert(job_id, BackgroundJob { command, block });
+            }
+            RuntimeEvent::BackgroundCompleted {
+                job_id,
+                command,
+                success,
+                exit_code,
+            } => {
+                let job = self.background_jobs.remove(&job_id);
+                let block = job.as_ref().map(|job| job.block);
+                let command = job.map_or(command, |job| job.command);
+                let status = if success { "Completed" } else { "Failed" };
+                let content = format!(
+                    "Background job {}\n\n{status} · exit {exit_code} · {command}",
+                    short_job_id(&job_id),
+                );
+                if let Some(index) = block
+                    && let Some((_, existing)) = self.transcript.get_mut(index)
+                {
+                    *existing = content;
+                    self.transcript_changed(index);
+                } else {
+                    self.push_transcript("tool", content);
+                }
+                self.turn_started = Some(Instant::now());
+                self.status = "working".into();
             }
             RuntimeEvent::Finished { content } => {
                 self.current_commentary = None;
@@ -1003,18 +931,26 @@ impl App {
                     "turn_end",
                     format!("Worked for {}", human_duration(elapsed)),
                 );
-                self.handle = None;
+                if self.background_jobs.is_empty() {
+                    self.handle = None;
+                }
                 self.compaction_started = None;
                 self.tool_started.clear();
                 self.tool_blocks.clear();
-                self.shell_streams.clear();
+                self.action_groups.clear();
                 self.final_response_rendered = false;
-                self.status = "ready".into();
-                if !self.steering_queue.is_empty() {
-                    let messages = self.steering_queue.drain(..).collect();
-                    self.start_messages(messages);
+                self.status = if self.background_jobs.is_empty() {
+                    "ready".into()
                 } else {
-                    self.start_next_queued_turn();
+                    "waiting for background jobs".into()
+                };
+                if self.handle.is_none() {
+                    if !self.steering_queue.is_empty() {
+                        let messages = self.steering_queue.drain(..).collect();
+                        self.start_messages(messages);
+                    } else {
+                        self.start_next_queued_turn();
+                    }
                 }
             }
             RuntimeEvent::Error { message } => {
@@ -1028,17 +964,37 @@ impl App {
                         if message == "cancelled" {
                             "Cancelled by user".into()
                         } else {
-                            message
+                            message.clone()
                         },
                     );
                 }
+                let execution_ids = self.action_groups.keys().cloned().collect::<Vec<_>>();
+                for execution_id in execution_ids {
+                    if message == "cancelled"
+                        && let Some(group) = self.action_groups.get_mut(&execution_id)
+                    {
+                        for action in &mut group.actions {
+                            if action.duration_ms.is_none() {
+                                action.duration_ms = Some(
+                                    action
+                                        .started
+                                        .elapsed()
+                                        .as_millis()
+                                        .min(u128::from(u64::MAX))
+                                        as u64,
+                                );
+                                action.error = Some("Cancelled".into());
+                            }
+                        }
+                    }
+                    self.refresh_action_group(&execution_id, true, Some(&message));
+                }
                 self.handle = None;
-                self.approval = None;
                 self.turn_started = None;
                 self.compaction_started = None;
                 self.tool_started.clear();
                 self.tool_blocks.clear();
-                self.shell_streams.clear();
+                self.action_groups.clear();
                 self.final_response_rendered = false;
                 self.status = "ready".into();
                 if restarting {
@@ -1121,6 +1077,29 @@ impl App {
                         result,
                     });
                 }
+                Some("capability_call") => {
+                    self.on_runtime(RuntimeEvent::CapabilityStarted {
+                        execution_id: message["execution_id"].as_str().unwrap_or_default().into(),
+                        call_id: message["call_id"].as_str().unwrap_or_default().into(),
+                        name: message["name"].as_str().unwrap_or_default().into(),
+                        label: message["label"].as_str().unwrap_or_default().into(),
+                    });
+                }
+                Some("capability_result") => {
+                    self.on_runtime(RuntimeEvent::CapabilityCompleted {
+                        execution_id: message["execution_id"].as_str().unwrap_or_default().into(),
+                        call_id: message["call_id"].as_str().unwrap_or_default().into(),
+                        name: message["name"].as_str().unwrap_or_default().into(),
+                        duration_ms: message["duration_ms"].as_u64().unwrap_or_default(),
+                        error: message["error"].as_str().map(str::to_owned),
+                    });
+                }
+                Some("notification") => {
+                    let content = message["content"].as_str().unwrap_or_default();
+                    if !content.is_empty() {
+                        self.push_transcript("note", content);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1141,7 +1120,7 @@ impl App {
                 "commentary" | "reasoning_summary" if !content.trim().is_empty() => {
                     activity_rendered = true;
                 }
-                "tool" | "patch" => activity_rendered = true,
+                "tool" | "actions" => activity_rendered = true,
                 _ => {}
             }
         }
@@ -1252,21 +1231,6 @@ impl App {
             self.on_picker_key(key);
             return;
         }
-        if self.approval.is_some() {
-            let command = match key.code {
-                KeyCode::Char('y') => Some(RuntimeCommand::ApproveOnce),
-                KeyCode::Char('n') | KeyCode::Esc => Some(RuntimeCommand::Deny),
-                _ => None,
-            };
-            if let Some(command) = command {
-                if let Some(handle) = &self.handle {
-                    let _ = handle.commands.send(command);
-                }
-                self.approval = None;
-            }
-            return;
-        }
-
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             if let Some(handle) = &self.handle {
                 handle.cancel();
@@ -1547,32 +1511,6 @@ fn draw(frame: &mut Frame, app: &mut App) {
         draw_command_suggestions(frame, app, composer_area);
     }
 
-    if let Some(approval) = &app.approval {
-        let width = frame.area().width.min(60);
-        let content_width = width.saturating_sub(2).max(1) as usize;
-        let mut detail = wrap_line(&approval.detail, content_width);
-        let height = (detail.len() as u16)
-            .saturating_add(3)
-            .min(frame.area().height);
-        detail.truncate(height.saturating_sub(3) as usize);
-        let area = centered(frame.area(), width, height);
-        frame.render_widget(Clear, area);
-        let mut lines = vec![Line::raw(format!("Allow {} once?", approval.name))];
-        lines.extend(detail.into_iter().map(Line::raw));
-        lines.push(Line::raw(""));
-        lines.push(Line::raw(if content_width >= 17 {
-            "[y] yes   [n] no"
-        } else if content_width >= 7 {
-            "[y] [n]"
-        } else {
-            "y/n"
-        }));
-        frame.render_widget(
-            Paragraph::new(lines).style(Style::default().bg(Color::Rgb(45, 40, 25))),
-            area,
-        );
-    }
-
     if let (Some(picker), Some(composer_area)) = (&app.picker, composer_area) {
         draw_picker(frame, picker, &app.catalog, composer_area);
     }
@@ -1691,7 +1629,7 @@ fn draw_composer(
         );
     }
 
-    if !app.composer_locked() && app.approval.is_none() && visible_height > 0 {
+    if !app.composer_locked() && visible_height > 0 {
         let inner_width = area.width.saturating_sub(4).max(1);
         let x = area.x + 2 + (layout.cursor_column() as u16).min(inner_width.saturating_sub(1));
         let y = area.y + 1 + layout.cursor_row().saturating_sub(row_offset) as u16;
@@ -1809,6 +1747,17 @@ fn picker_options(picker: &Picker, catalog: &CommandCatalog) -> Vec<PickerItem> 
     }
 }
 
+fn model_selection_invocation(
+    model: String,
+    reasoning: String,
+    service_tier: String,
+) -> CommandInvocation {
+    CommandInvocation {
+        name: "model".into(),
+        arguments: format!("{model} {reasoning} {service_tier}"),
+    }
+}
+
 fn draw_picker(frame: &mut Frame, picker: &Picker, catalog: &CommandCatalog, composer: Rect) {
     let options = picker_options(picker, catalog);
     let selected = match picker {
@@ -1889,12 +1838,9 @@ fn compact_path(path: &std::path::Path) -> String {
     }
 }
 
-fn url_host(url: &str) -> &str {
-    url.split_once("://")
-        .map_or(url, |(_, remainder)| remainder)
-        .split('/')
-        .next()
-        .unwrap_or("")
+fn short_job_id(job_id: &str) -> &str {
+    let id = job_id.strip_prefix("job-").unwrap_or(job_id);
+    id.get(..8).unwrap_or(id)
 }
 
 fn picker_area(composer: Rect, height: u16) -> Rect {
@@ -2019,32 +1965,18 @@ fn live_transcript_tail(app: &App, width: usize) -> Vec<Line<'static>> {
                 .find(|block| !block.lines.is_empty())
                 .map(|block| block.kind)
         });
-    if let Some(turn_started) = app.turn_started {
-        let (activity, started) = match app.status.as_str() {
-            "compacting" => ("Compacting", app.compaction_started.unwrap_or(turn_started)),
-            "searching" => (
-                "Searching",
-                app.tool_started
-                    .values()
-                    .filter(|(name, _)| name == "web_search")
-                    .map(|(_, started)| *started)
-                    .min()
-                    .unwrap_or(turn_started),
-            ),
-            _ => ("Working", turn_started),
+    if let Some(turn_started) = app.turn_started
+        && app.action_groups.is_empty()
+    {
+        let (activity, started) = if app.status == "compacting" {
+            ("Compacting", app.compaction_started.unwrap_or(turn_started))
+        } else {
+            ("Working", turn_started)
         };
         let label = format!("{activity} for {}", human_duration(started.elapsed()));
-        let kind = if activity == "Searching" {
-            TranscriptBlockKind::TurnWorking
-        } else {
-            TranscriptBlockKind::Activity
-        };
+        let kind = TranscriptBlockKind::Activity;
         push_block_separator(&mut lines, previous_kind, kind, width);
-        if activity == "Searching" {
-            push_message(&mut lines, "turn_working", &label, width);
-        } else {
-            lines.push(activity_indicator(&app.throbber_state, &label, width));
-        }
+        lines.push(activity_indicator(&app.throbber_state, &label, width));
         previous_kind = Some(kind);
     }
     if push_message_queue(
@@ -2189,7 +2121,7 @@ fn push_transcript_block(
 }
 
 fn push_message(lines: &mut Vec<Line<'static>>, role: &str, content: &str, width: usize) {
-    if role == "turn_end" || role == "turn_working" || role == "compaction_end" {
+    if role == "turn_end" || role == "compaction_end" {
         lines.push(Line::raw(turn_divider(content, width)));
         return;
     }
@@ -2201,8 +2133,8 @@ fn push_message(lines: &mut Vec<Line<'static>>, role: &str, content: &str, width
         push_tool(lines, content, width);
         return;
     }
-    if role == "patch" {
-        push_patch(lines, content, width);
+    if role == "actions" {
+        push_actions(lines, content, width);
         return;
     }
     if role == "reasoning_summary" {
@@ -2213,7 +2145,7 @@ fn push_message(lines: &mut Vec<Line<'static>>, role: &str, content: &str, width
         push_commentary(lines, content, width);
         return;
     }
-    if role == "you" || role == "phi" || role == "processes" {
+    if role == "you" || role == "phi" {
         push_markdown(lines, role, content, width);
         return;
     }
@@ -2319,7 +2251,6 @@ fn push_markdown(lines: &mut Vec<Line<'static>>, role: &str, content: &str, widt
     } else {
         Style::default()
     };
-    let code_inset = usize::from(role == "processes") * 2;
     push_markdown_content(
         lines,
         content,
@@ -2330,7 +2261,7 @@ fn push_markdown(lines: &mut Vec<Line<'static>>, role: &str, content: &str, widt
             block: block_style,
             base: Style::default(),
             marker: if role == "you" { "‣ " } else { "• " },
-            code_inset,
+            code_inset: 0,
             vertical_inset: usize::from(role == "you"),
         },
     );
@@ -2741,8 +2672,39 @@ fn push_tool(lines: &mut Vec<Line<'static>>, content: &str, width: usize) {
     }
 }
 
-fn push_patch(lines: &mut Vec<Line<'static>>, content: &str, width: usize) {
-    diff_render::push(lines, content, width);
+fn push_actions(lines: &mut Vec<Line<'static>>, content: &str, width: usize) {
+    let mut content = content.lines();
+    let heading = content.next().unwrap_or("Working");
+    lines.push(Line::styled(
+        truncate_width(&format!("◆ {heading}"), width),
+        Style::default()
+            .fg(Color::Rgb(190, 190, 185))
+            .add_modifier(Modifier::BOLD),
+    ));
+    for row in content {
+        if let Some(error) = row.strip_prefix("! ") {
+            lines.push(Line::styled(
+                truncate_width(&format!("    {error}"), width),
+                Style::default().fg(Color::Red),
+            ));
+            continue;
+        }
+        let mut characters = row.chars();
+        let status = characters.next().unwrap_or('◌');
+        let detail = characters.as_str().trim_start();
+        let color = match status {
+            '✓' => Color::Green,
+            '×' => Color::Red,
+            _ => Color::DarkGray,
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!("  {status} "), Style::default().fg(color)),
+            Span::styled(
+                truncate_width(detail, width.saturating_sub(4)),
+                Style::default().fg(Color::Rgb(165, 165, 160)),
+            ),
+        ]));
+    }
 }
 
 fn turn_divider(label: &str, width: usize) -> String {
@@ -2805,254 +2767,65 @@ fn truncate_middle_width(value: &str, width: usize) -> String {
     format!("{left}…{right}")
 }
 
-fn display_command(arguments: &serde_json::Value) -> String {
-    arguments
-        .get("cmd")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("command")
-        .to_owned()
-}
-
-fn process_tool_result(result: &serde_json::Value, elapsed: Duration) -> String {
-    if let Some(error) = result.get("error").and_then(serde_json::Value::as_str) {
-        return format!("Failed to list background processes\n\n{error}");
-    }
-    let processes = result["processes"].as_array().cloned().unwrap_or_default();
-    if processes.is_empty() {
-        return format!("No background processes · {}", human_duration(elapsed));
-    }
-    let output = processes
-        .iter()
-        .map(|process| {
-            let status = if process["status"].as_str() == Some("running") {
-                format!(
-                    "Running for {}",
-                    human_duration(Duration::from_millis(
-                        process["elapsed_ms"].as_u64().unwrap_or_default()
-                    ))
-                )
-            } else if let Some(code) = process["exit_code"].as_i64() {
-                format!("Finished · exit {code}")
-            } else {
-                "Finished".into()
-            };
-            format!(
-                "{status} · {}",
-                process["command"].as_str().unwrap_or("command")
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!(
-        "Checked background processes · {}\n\n{output}",
-        human_duration(elapsed),
-    )
-}
-
-fn display_relative_path(workspace: &Path, path: &str) -> String {
-    Path::new(path)
-        .strip_prefix(workspace)
-        .unwrap_or_else(|_| Path::new(path))
-        .display()
-        .to_string()
-        .trim_start_matches("./")
-        .to_owned()
-}
-
-fn patch_result(result: &serde_json::Value, elapsed: Duration) -> String {
-    if let Some(error) = result.get("error").and_then(serde_json::Value::as_str) {
-        let error = error.split_whitespace().collect::<Vec<_>>().join(" ");
-        return format!(
-            "Patch failed · {} · {}",
-            human_duration(elapsed),
-            truncate_display(&error, 2_000)
-        );
-    }
-    let changes = result
-        .get("changes")
-        .and_then(serde_json::Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let descriptions = changes
-        .iter()
-        .map(|change| {
-            let path = change["path"].as_str().unwrap_or("unknown");
-            let description = match change["operation"].as_str() {
-                Some("create") => format!("Created `{path}`"),
-                Some("replace") => format!("Updated `{path}`"),
-                Some("delete") => format!("Deleted `{path}`"),
-                Some("move") => format!(
-                    "Moved `{path}` → `{}`",
-                    change["destination"].as_str().unwrap_or("unknown")
-                ),
-                _ => format!("Changed `{path}`"),
-            };
-            (
-                description,
-                change["diff"]
-                    .as_str()
-                    .unwrap_or("")
-                    .trim_end_matches(['\r', '\n']),
-            )
-        })
-        .collect::<Vec<_>>();
-    if descriptions.len() == 1 {
-        return format!(
-            "{} · {}\n\n{}",
-            descriptions[0].0,
-            human_duration(elapsed),
-            descriptions[0].1
-        );
-    }
-    let details = descriptions
-        .iter()
-        .map(|(description, diff)| format!("{description}\n{diff}"))
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    format!(
-        "Patched {} files · {}\n\n{}",
-        descriptions.len(),
-        human_duration(elapsed),
-        details
-    )
-}
-
-fn read_file_label(workspace: &Path, path: &str) -> String {
-    if let Some(resource) = path.strip_prefix("skill://") {
-        if resource.ends_with("/SKILL.md") {
-            let name = resource.trim_end_matches("/SKILL.md");
-            return format!("Read skill `{name}`");
-        }
-        return format!("Read skill resource `{resource}`");
-    }
-    format!("Read {}", display_relative_path(workspace, path))
-}
-
-fn workflow_action_label(
-    action: &str,
-    arguments: &serde_json::Value,
-    names: &HashMap<String, String>,
-) -> String {
-    arguments["task_id"]
-        .as_str()
-        .and_then(|task_id| names.get(task_id))
-        .map_or_else(
-            || format!("{action} workflow"),
-            |workflow| format!("{action} workflow `{workflow}`"),
-        )
-}
-
-fn workflow_tool_result(name: &str, result: &serde_json::Value, elapsed: Duration) -> String {
-    if let Some(error) = result.get("error").and_then(serde_json::Value::as_str) {
-        let action = match name {
-            "Workflow" => "start",
-            "TaskOutput" => "check",
-            "TaskStop" => "stop",
-            _ => "run",
-        };
-        return format!(
-            "Failed to {action} workflow\n\n{}",
-            truncate_display(error, 2_000)
-        );
-    }
-
-    let workflow = result["workflow"]
-        .as_str()
-        .or_else(|| result["state"]["workflow"].as_str())
-        .unwrap_or("unknown");
-    match name {
-        "Workflow" => format!(
-            "Started workflow `{workflow}` · {}\n\nRunning in background",
-            human_duration(elapsed)
-        ),
-        "TaskOutput" => {
-            let status = result["status"].as_str().unwrap_or("unknown");
-            let duration = workflow_duration(result, elapsed);
-            let label = match status {
-                "pending" | "running" => "still running",
-                "completed" => "completed",
-                "failed" => "failed",
-                "cancelled" => "cancelled",
-                other => other,
-            };
-            let mut output = format!(
-                "Workflow `{workflow}` {label} · {}",
-                human_duration(duration)
-            );
-            let mut details = workflow_summary(result);
-            if status == "failed"
-                && let Some(error) = result["state"]["error"].as_str()
-            {
-                details.push(truncate_display(error, 2_000));
-            }
-            if !details.is_empty() {
-                output.push_str("\n\n");
-                output.push_str(&details.join("\n"));
-            }
-            output
-        }
-        "TaskStop" => match result["status"].as_str() {
-            Some("cancelled") => format!("Stopped workflow `{workflow}`"),
-            Some("not_running") => format!("Workflow `{workflow}` is not running"),
-            Some(status) => format!("Workflow `{workflow}`: {status}"),
-            None => format!("Stopped workflow `{workflow}`"),
-        },
-        _ => format!("Ran workflow `{workflow}`"),
-    }
-}
-
-fn workflow_duration(result: &serde_json::Value, fallback: Duration) -> Duration {
-    let Some(started) = result["state"]["startedAt"].as_u64() else {
-        return fallback;
-    };
-    let ended = result["state"]["completedAt"].as_u64().or_else(|| {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .and_then(|duration| u64::try_from(duration.as_millis()).ok())
-    });
-    ended
-        .and_then(|ended| ended.checked_sub(started))
-        .map(Duration::from_millis)
-        .unwrap_or(fallback)
-}
-
-fn workflow_summary(result: &serde_json::Value) -> Vec<String> {
-    let summary = &result["summary"];
-    let mut details = Vec::new();
-    if let Some(phase) = summary["phase"].as_str() {
-        details.push(format!("Phase: {phase}"));
-    }
-
-    let agents = &summary["agents"];
-    let running = agents["running"].as_u64().unwrap_or_default();
-    let completed = agents["completed"].as_u64().unwrap_or_default();
-    let failed = agents["failed"].as_u64().unwrap_or_default();
-    let mut counts = Vec::new();
-    if running > 0 {
-        counts.push(format!("{running} running"));
-    }
-    if completed > 0 {
-        counts.push(format!("{completed} completed"));
-    }
-    if failed > 0 {
-        counts.push(format!("{failed} failed"));
-    }
-    if !counts.is_empty() {
-        details.push(format!("Agents: {}", counts.join(" · ")));
-    }
-    if let Some(log) = summary["latestLog"].as_str() {
-        details.push(format!("Latest: {}", truncate_display(log, 500)));
-    }
-    details
-}
-
 fn tool_result(result: &serde_json::Value) -> String {
     truncate_display(&raw_process_result(result), 2_000)
 }
 
-fn shell_result(result: &serde_json::Value) -> String {
-    compact_shell_output(&raw_process_result(result))
+fn action_group_content(group: &ActionGroup, completed: bool, failure: Option<&str>) -> String {
+    let elapsed = action_duration(
+        group
+            .started
+            .elapsed()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64,
+    );
+    let count = group.actions.len();
+    let noun = if count == 1 { "action" } else { "actions" };
+    let mut content = if failure == Some("cancelled") {
+        format!("Cancelled after {count} {noun} · {elapsed}")
+    } else if let Some(error) = failure {
+        format!("Failed after {count} {noun} · {elapsed}\n! {error}")
+    } else if completed {
+        format!("Completed {count} {noun} · {elapsed}")
+    } else {
+        format!("Working · {elapsed}")
+    };
+    for action in &group.actions {
+        let (status, duration) = match action.duration_ms {
+            Some(duration) if action.error.as_deref() == Some("Cancelled") => ('–', duration),
+            Some(duration) if action.error.is_some() => ('×', duration),
+            Some(duration) => ('✓', duration),
+            None => (
+                '◌',
+                action
+                    .started
+                    .elapsed()
+                    .as_millis()
+                    .min(u128::from(u64::MAX)) as u64,
+            ),
+        };
+        content.push_str(&format!(
+            "\n{status} {} · {}",
+            action.label,
+            action_duration(duration)
+        ));
+        if let Some(error) = &action.error
+            && error != "Cancelled"
+        {
+            content.push_str(&format!("\n! {error}"));
+        }
+    }
+    content
+}
+
+fn action_duration(milliseconds: u64) -> String {
+    if milliseconds < 1_000 {
+        format!("{milliseconds}ms")
+    } else if milliseconds < 10_000 {
+        format!("{:.1}s", milliseconds as f64 / 1_000.0)
+    } else {
+        human_duration(Duration::from_millis(milliseconds))
+    }
 }
 
 fn raw_process_result(result: &serde_json::Value) -> String {
@@ -3076,26 +2849,6 @@ fn raw_process_result(result: &serde_json::Value) -> String {
         output = format!("Exited with code {code}");
     }
     output
-}
-
-fn compact_shell_output(value: &str) -> String {
-    let normalized = value.replace("\r\n", "\n");
-    let mut lines = normalized.split('\n').collect::<Vec<_>>();
-    if normalized.ends_with('\n') {
-        lines.pop();
-    }
-    if lines.len() <= 4 {
-        return lines.join("\n");
-    }
-    let omitted = lines.len() - 4;
-    let unit = if omitted == 1 { "line" } else { "lines" };
-    format!(
-        "{}\n{}\n… (+ {omitted} {unit})\n{}\n{}",
-        lines[0],
-        lines[1],
-        lines[lines.len() - 2],
-        lines[lines.len() - 1]
-    )
 }
 
 fn truncate_display(value: &str, max_chars: usize) -> String {
@@ -3148,17 +2901,6 @@ fn human_tokens(tokens: u64) -> String {
     format!("{}K", formatted.trim_end_matches('0').trim_end_matches('.'))
 }
 
-fn centered(area: Rect, width: u16, height: u16) -> Rect {
-    let width = width.min(area.width);
-    let height = height.min(area.height);
-    Rect {
-        x: area.x + area.width.saturating_sub(width) / 2,
-        y: area.y + area.height.saturating_sub(height) / 2,
-        width,
-        height,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3170,13 +2912,6 @@ mod tests {
                 workspace: ".".into(),
                 config_path: "phi.json".into(),
                 session_id: Some("00000000-0000-4000-8000-000000000000".into()),
-                allow_shell: false,
-                allow_write: false,
-                interactive_approvals: true,
-                full_access: false,
-                workspace_only: false,
-                processes: std::sync::Arc::new(phi_runtime::ProcessManager::default()),
-                workflows: std::sync::Arc::new(phi_runtime::WorkflowTasks::default()),
                 output_schema: None,
                 observability: None,
             },
@@ -3254,14 +2989,13 @@ mod tests {
             TranscriptBlockKind::Assistant,
             TranscriptBlockKind::Reasoning,
             TranscriptBlockKind::Tool,
-            TranscriptBlockKind::Patch,
+            TranscriptBlockKind::Tool,
             TranscriptBlockKind::Note,
             TranscriptBlockKind::Error,
-            TranscriptBlockKind::ProcessOutput,
+            TranscriptBlockKind::Note,
             TranscriptBlockKind::ResponseStart,
             TranscriptBlockKind::TurnEnd,
             TranscriptBlockKind::CompactionEnd,
-            TranscriptBlockKind::TurnWorking,
             TranscriptBlockKind::Activity,
         ];
 
@@ -3283,14 +3017,13 @@ mod tests {
             ("phi", "assistant"),
             ("reasoning_summary", "reasoning"),
             ("tool", "tool"),
-            ("patch", "patch"),
+            ("tool", "tool"),
             ("note", "note"),
             ("error", "error"),
-            ("processes", "process"),
+            ("phi", "process"),
             ("response_start", ""),
             ("turn_end", "done"),
             ("compaction_end", "compacted"),
-            ("turn_working", "working"),
         ];
 
         for (role, content) in cases {
@@ -3380,15 +3113,14 @@ mod tests {
             ("you", "user", "tool", "tool"),
             ("tool", "tool one", "tool", "tool two"),
             ("tool", "tool", "phi", "assistant"),
-            ("tool", "tool", "patch", "patch"),
-            ("patch", "patch", "tool", "tool"),
+            ("tool", "tool", "tool", "tool"),
+            ("tool", "tool", "tool", "tool"),
             ("note", "note", "error", "error"),
-            ("error", "error", "processes", "process"),
-            ("processes", "process", "note", "note"),
+            ("error", "error", "phi", "process"),
+            ("phi", "process", "note", "note"),
             ("response_start", "", "phi", "assistant"),
             ("turn_end", "done", "you", "user"),
             ("compaction_end", "compacted", "turn_end", "done"),
-            ("turn_working", "working", "tool", "tool"),
         ];
 
         for width in [8, 40] {
@@ -3420,8 +3152,8 @@ mod tests {
             ("phi", "assistant"),
             ("reasoning_summary", "reasoning"),
             ("tool", "tool"),
-            ("patch", "patch"),
-            ("processes", "process"),
+            ("tool", "tool"),
+            ("phi", "process"),
             ("note", "note"),
             ("error", "error"),
             ("turn_end", "done"),
@@ -3519,7 +3251,7 @@ mod tests {
             ("you", "a wrapped user message"),
             ("reasoning_summary", "reasoning\ncontinued"),
             ("tool", "Ran `test`\n\nline one\nline two"),
-            ("patch", "patch output"),
+            ("tool", "patch output"),
             ("phi", "```text\nanswer\n```"),
             ("turn_end", "done"),
         ] {
@@ -3579,47 +3311,124 @@ mod tests {
         });
         app.on_runtime(RuntimeEvent::ToolStarted {
             call_id: "read".into(),
-            name: "read_file".into(),
+            name: "execute".into(),
             arguments: serde_json::json!({ "path": "src/main.rs" }),
         });
         assert_eq!(app.transcript[0], ("phi".into(), "hi".into()));
-        assert_eq!(app.transcript[1].1, "Read src/main.rs");
+        assert_eq!(app.transcript[1], ("actions".into(), "Working".into()));
     }
 
     #[test]
-    fn shows_context_compaction_lifecycle_without_blocking_the_transcript() {
+    fn capability_actions_update_live_and_keep_start_order() {
         let mut app = app();
-        app.on_runtime(RuntimeEvent::ContextCompactionStatus {
-            job_id: "J1".into(),
-            status: "queued".into(),
+        app.on_runtime(RuntimeEvent::ToolStarted {
+            call_id: "execute-1".into(),
+            name: "execute".into(),
+            arguments: serde_json::json!({ "code": "Promise.all([])" }),
         });
-        assert_eq!(app.status, "context J1 queued");
-        assert!(app.transcript.is_empty());
+        app.on_runtime(RuntimeEvent::CapabilityStarted {
+            execution_id: "execute-1".into(),
+            call_id: "cap-1".into(),
+            name: "files.read".into(),
+            label: "files.read README.md".into(),
+        });
+        app.on_runtime(RuntimeEvent::CapabilityStarted {
+            execution_id: "execute-1".into(),
+            call_id: "cap-2".into(),
+            name: "search.text".into(),
+            label: "search.text \"PluginHost\"".into(),
+        });
 
-        app.on_runtime(RuntimeEvent::ContextCompactionStatus {
-            job_id: "J1".into(),
-            status: "running".into(),
+        let live = &app.transcript[0].1;
+        assert!(live.starts_with("Working · "));
+        assert!(live.find("files.read").unwrap() < live.find("search.text").unwrap());
+        assert_eq!(live.matches('◌').count(), 2);
+
+        app.on_runtime(RuntimeEvent::CapabilityCompleted {
+            execution_id: "execute-1".into(),
+            call_id: "cap-2".into(),
+            name: "search.text".into(),
+            duration_ms: 8,
+            error: Some("pattern rejected".into()),
         });
-        assert_eq!(app.status, "context J1 running");
-        app.on_runtime(RuntimeEvent::ContextCompactionStatus {
-            job_id: "J2".into(),
-            status: "running".into(),
+        app.on_runtime(RuntimeEvent::CapabilityCompleted {
+            execution_id: "execute-1".into(),
+            call_id: "cap-1".into(),
+            name: "files.read".into(),
+            duration_ms: 2,
+            error: None,
         });
-        assert_eq!(app.status, "context J1 running (+1)");
-        app.on_runtime(RuntimeEvent::ContextCompactionStatus {
-            job_id: "J1".into(),
-            status: "applied".into(),
+        app.on_runtime(RuntimeEvent::ToolCompleted {
+            call_id: "execute-1".into(),
+            name: "execute".into(),
+            result: serde_json::json!({ "files": 1 }),
         });
-        assert_eq!(app.status, "context J2 running");
-        assert_eq!(
-            app.transcript[0],
-            ("note".into(), "Context compaction J1: applied".into())
+
+        let completed = &app.transcript[0].1;
+        assert!(completed.starts_with("Completed 2 actions · "));
+        assert!(completed.find("files.read").unwrap() < completed.find("search.text").unwrap());
+        assert!(completed.contains("✓ files.read README.md · 2ms"));
+        assert!(completed.contains("× search.text \"PluginHost\" · 8ms"));
+        assert!(completed.contains("pattern rejected"));
+        assert!(app.action_groups.is_empty());
+    }
+
+    #[test]
+    fn cancellation_finalizes_running_actions() {
+        let mut app = app();
+        app.on_runtime(RuntimeEvent::ToolStarted {
+            call_id: "execute-1".into(),
+            name: "execute".into(),
+            arguments: serde_json::json!({}),
+        });
+        app.on_runtime(RuntimeEvent::CapabilityStarted {
+            execution_id: "execute-1".into(),
+            call_id: "cap-1".into(),
+            name: "process.exec".into(),
+            label: "process.exec \"cargo test\"".into(),
+        });
+
+        app.on_runtime(RuntimeEvent::Error {
+            message: "cancelled".into(),
+        });
+
+        assert!(
+            app.transcript[0]
+                .1
+                .starts_with("Cancelled after 1 action · ")
         );
-        app.on_runtime(RuntimeEvent::ContextCompactionStatus {
-            job_id: "J2".into(),
-            status: "failed".into(),
-        });
-        assert_eq!(app.status, "working");
+        assert!(app.transcript[0].1.contains("– process.exec"));
+        assert_eq!(app.transcript[1].1, "Cancelled by user");
+        assert!(app.action_groups.is_empty());
+    }
+
+    #[test]
+    fn restored_history_reconstructs_completed_actions() {
+        let mut app = app();
+        app.restore_history(vec![
+            serde_json::json!({
+                "kind": "tool_call", "call_id": "execute-1", "name": "execute",
+                "arguments": "{\"code\":\"return await files.read({path:'README.md'})\"}"
+            }),
+            serde_json::json!({
+                "kind": "capability_call", "execution_id": "execute-1",
+                "call_id": "cap-1", "name": "files.read",
+                "label": "files.read README.md"
+            }),
+            serde_json::json!({
+                "kind": "capability_result", "execution_id": "execute-1",
+                "call_id": "cap-1", "name": "files.read",
+                "duration_ms": 3, "error": null
+            }),
+            serde_json::json!({
+                "kind": "tool_result", "call_id": "execute-1",
+                "content": "{\"content\":\"# Phi\"}"
+            }),
+        ]);
+
+        assert_eq!(app.transcript[0].0, "actions");
+        assert!(app.transcript[0].1.starts_with("Completed 1 action · "));
+        assert!(app.transcript[0].1.contains("✓ files.read README.md · 3ms"));
     }
 
     #[test]
@@ -3633,7 +3442,7 @@ mod tests {
         });
         app.on_runtime(RuntimeEvent::ToolStarted {
             call_id: "read".into(),
-            name: "read_file".into(),
+            name: "execute".into(),
             arguments: serde_json::json!({ "path": "src/main.rs" }),
         });
         app.on_runtime(RuntimeEvent::ModelDelta {
@@ -3650,7 +3459,7 @@ mod tests {
                     "reasoning_summary".into(),
                     "Checked **the request**.".into()
                 ),
-                ("tool".into(), "Read src/main.rs".into()),
+                ("actions".into(), "Working".into()),
                 ("response_start".into(), String::new()),
             ]
         );
@@ -3706,8 +3515,8 @@ mod tests {
     }
 
     #[test]
-    fn separates_finished_fallback_after_tool_and_patch_events() {
-        for name in ["read_file", "patch"] {
+    fn separates_finished_fallback_after_tool_events() {
+        for name in ["execute", "tool"] {
             let mut app = app();
             app.on_runtime(RuntimeEvent::ToolStarted {
                 call_id: name.into(),
@@ -3717,7 +3526,7 @@ mod tests {
             app.on_runtime(RuntimeEvent::ToolCompleted {
                 call_id: name.into(),
                 name: name.into(),
-                result: if name == "patch" {
+                result: if name == "tool" {
                     serde_json::json!({ "changes": [] })
                 } else {
                     serde_json::json!({ "content": "source" })
@@ -3748,20 +3557,16 @@ mod tests {
         });
         app.on_runtime(RuntimeEvent::ToolStarted {
             call_id: "read".into(),
-            name: "read_file".into(),
+            name: "execute".into(),
             arguments: serde_json::json!({ "path": "src/main.rs" }),
         });
         app.on_runtime(RuntimeEvent::ToolCompleted {
             call_id: "read".into(),
-            name: "read_file".into(),
+            name: "execute".into(),
             result: serde_json::json!({ "content": "source" }),
         });
         app.on_runtime(RuntimeEvent::ReasoningSummaryDelta {
             content: "Reviewing.".into(),
-        });
-        app.on_runtime(RuntimeEvent::ContextCompactionStatus {
-            job_id: "J1".into(),
-            status: "applied".into(),
         });
         app.on_runtime(RuntimeEvent::ModelDelta {
             content: "Final ".into(),
@@ -3787,9 +3592,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 "reasoning_summary",
-                "tool",
+                "actions",
                 "reasoning_summary",
-                "note",
                 "response_start",
                 "phi",
                 "turn_end",
@@ -3830,23 +3634,23 @@ mod tests {
         });
         app.on_runtime(RuntimeEvent::ToolStarted {
             call_id: "read".into(),
-            name: "read_file".into(),
-            arguments: serde_json::json!({ "path": "config.scm" }),
+            name: "execute".into(),
+            arguments: serde_json::json!({ "path": "config.js" }),
         });
         app.on_runtime(RuntimeEvent::ToolCompleted {
             call_id: "read".into(),
-            name: "read_file".into(),
+            name: "execute".into(),
             result: serde_json::json!({ "content": "config" }),
         });
         app.on_runtime(RuntimeEvent::ToolStarted {
             call_id: "status".into(),
-            name: "list_processes".into(),
+            name: "execute".into(),
             arguments: serde_json::json!({}),
         });
         app.on_runtime(RuntimeEvent::ToolCompleted {
             call_id: "status".into(),
-            name: "list_processes".into(),
-            result: serde_json::json!({ "processes": [] }),
+            name: "execute".into(),
+            result: serde_json::json!({ "phi": [] }),
         });
         app.on_runtime(RuntimeEvent::CommentaryDelta {
             content: "The summary request is enabled.".into(),
@@ -3865,8 +3669,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 "commentary",
-                "tool",
-                "tool",
+                "actions",
+                "actions",
                 "commentary",
                 "response_start",
                 "phi",
@@ -3902,8 +3706,8 @@ mod tests {
         });
         app.on_runtime(RuntimeEvent::ToolStarted {
             call_id: "read".into(),
-            name: "read_file".into(),
-            arguments: serde_json::json!({ "path": "config.scm" }),
+            name: "execute".into(),
+            arguments: serde_json::json!({ "path": "config.js" }),
         });
 
         assert_eq!(
@@ -3914,7 +3718,7 @@ mod tests {
             [
                 ("commentary", "First checkpoint."),
                 ("commentary", "Second checkpoint."),
-                ("tool", "Read config.scm")
+                ("actions", "Working")
             ]
         );
     }
@@ -3947,15 +3751,15 @@ mod tests {
         });
         with_empty.on_runtime(RuntimeEvent::ToolStarted {
             call_id: "read".into(),
-            name: "read_file".into(),
-            arguments: serde_json::json!({ "path": "config.scm" }),
+            name: "execute".into(),
+            arguments: serde_json::json!({ "path": "config.js" }),
         });
 
         let mut without_empty = app();
         without_empty.on_runtime(RuntimeEvent::ToolStarted {
             call_id: "read".into(),
-            name: "read_file".into(),
-            arguments: serde_json::json!({ "path": "config.scm" }),
+            name: "execute".into(),
+            arguments: serde_json::json!({ "path": "config.js" }),
         });
 
         assert_eq!(
@@ -4008,8 +3812,8 @@ mod tests {
                     "phase": "commentary", "content": "Checking."
                 }),
                 serde_json::json!({
-                    "kind": "tool_call", "call_id": "read", "name": "read_file",
-                    "arguments": "{\"path\":\"config.scm\"}"
+                    "kind": "tool_call", "call_id": "read", "name": "execute",
+                    "arguments": "{\"path\":\"config.js\"}"
                 }),
                 serde_json::json!({
                     "kind": "tool_result", "call_id": "read",
@@ -4027,7 +3831,14 @@ mod tests {
                 .iter()
                 .map(|(role, _)| role.as_str())
                 .collect::<Vec<_>>(),
-            ["you", "commentary", "tool", "response_start", "phi", "you"]
+            [
+                "you",
+                "commentary",
+                "actions",
+                "response_start",
+                "phi",
+                "you"
+            ]
         );
         assert_eq!(app.transcript.last().unwrap().1, "new question");
     }
@@ -4114,165 +3925,6 @@ mod tests {
             app.transcript[0],
             ("error".into(), "Cancelled by user".into())
         );
-    }
-
-    #[test]
-    fn shows_search_while_running_and_retains_completion() {
-        let mut app = app();
-        app.turn_started = Some(Instant::now());
-        app.on_runtime(RuntimeEvent::ToolStarted {
-            call_id: "search".into(),
-            name: "web_search".into(),
-            arguments: serde_json::json!({}),
-        });
-        assert_eq!(app.status, "searching");
-        assert_eq!(app.transcript[0].1, "Searching the web");
-        app.tool_started.insert(
-            "search".into(),
-            ("web_search".into(), Instant::now() - Duration::from_secs(3)),
-        );
-
-        app.on_runtime(RuntimeEvent::ToolCompleted {
-            call_id: "search".into(),
-            name: "web_search".into(),
-            result: serde_json::json!({
-                "action": { "type": "search", "sources": [{}, {}] }
-            }),
-        });
-
-        assert_eq!(app.status, "working");
-        assert_eq!(app.transcript[0].1, "Searched the web · 3s\n\n2 sources");
-    }
-
-    #[test]
-    fn shows_skill_reads_without_echoing_instructions() {
-        let mut app = app();
-        app.on_runtime(RuntimeEvent::ToolStarted {
-            call_id: "skill".into(),
-            name: "read_file".into(),
-            arguments: serde_json::json!({ "path": "skill://review/SKILL.md" }),
-        });
-        assert_eq!(app.transcript[0].1, "Read skill `review`");
-        app.on_runtime(RuntimeEvent::ToolCompleted {
-            call_id: "skill".into(),
-            name: "read_file".into(),
-            result: serde_json::json!({
-                "path": "skill://review/SKILL.md",
-                "content": "secret instructions"
-            }),
-        });
-        assert_eq!(app.transcript[0].1, "Read skill `review`");
-        assert!(!app.transcript[0].1.contains("secret instructions"));
-
-        app.on_runtime(RuntimeEvent::ToolStarted {
-            call_id: "reference".into(),
-            name: "read_file".into(),
-            arguments: serde_json::json!({ "path": "skill://review/references/details.md" }),
-        });
-        app.on_runtime(RuntimeEvent::ToolCompleted {
-            call_id: "reference".into(),
-            name: "read_file".into(),
-            result: serde_json::json!({
-                "path": "skill://review/references/details.md",
-                "content": "more secret instructions"
-            }),
-        });
-        assert_eq!(
-            app.transcript[1].1,
-            "Read skill resource `review/references/details.md`"
-        );
-        assert!(!app.transcript[1].1.contains("more secret instructions"));
-    }
-
-    #[test]
-    fn shows_completed_patch_operations() {
-        let mut app = app();
-        app.on_runtime(RuntimeEvent::ToolStarted {
-            call_id: "patch".into(),
-            name: "patch".into(),
-            arguments: serde_json::json!({ "patch": "ignored by the UI" }),
-        });
-        assert_eq!(app.transcript[0].1, "Applying patch");
-        app.on_runtime(RuntimeEvent::ToolCompleted {
-            call_id: "patch".into(),
-            name: "patch".into(),
-            result: serde_json::json!({
-                "changes": [
-                    {
-                        "operation": "create",
-                        "path": "new.rs",
-                        "diff": "--- /dev/null\n+++ new.rs\n@@ -0,0 +1 @@\n+new\n"
-                    },
-                    {
-                        "operation": "replace",
-                        "path": "src/main.rs",
-                        "diff": "--- src/main.rs\n+++ src/main.rs\n@@ -1 +1 @@\n-old\n+new\n"
-                    },
-                    {
-                        "operation": "move",
-                        "path": "old.rs",
-                        "destination": "moved.rs",
-                        "diff": "--- old.rs\n+++ moved.rs\n"
-                    },
-                    {
-                        "operation": "delete",
-                        "path": "unused.rs",
-                        "diff": "--- unused.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-unused\n"
-                    },
-                ]
-            }),
-        });
-        assert_eq!(
-            app.transcript[0].1,
-            concat!(
-                "Patched 4 files · 0s\n\n",
-                "Created `new.rs`\n--- /dev/null\n+++ new.rs\n@@ -0,0 +1 @@\n+new\n\n",
-                "Updated `src/main.rs`\n--- src/main.rs\n+++ src/main.rs\n@@ -1 +1 @@\n-old\n+new\n\n",
-                "Moved `old.rs` → `moved.rs`\n--- old.rs\n+++ moved.rs\n\n",
-                "Deleted `unused.rs`\n--- unused.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-unused"
-            )
-        );
-    }
-
-    #[test]
-    fn keeps_patch_failures_on_one_line() {
-        let content = patch_result(
-            &serde_json::json!({
-                "error": "failed to match hunk\nexpected nearby context"
-            }),
-            Duration::from_secs(2),
-        );
-        assert_eq!(
-            content,
-            "Patch failed · 2s · failed to match hunk expected nearby context"
-        );
-
-        let mut lines = Vec::new();
-        push_message(&mut lines, "patch", &content, 80);
-        assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].to_string(), content);
-    }
-
-    #[test]
-    fn labels_opened_web_pages_separately() {
-        let mut app = app();
-        app.on_runtime(RuntimeEvent::ToolStarted {
-            call_id: "page".into(),
-            name: "web_search".into(),
-            arguments: serde_json::json!({}),
-        });
-        app.on_runtime(RuntimeEvent::ToolCompleted {
-            call_id: "page".into(),
-            name: "web_search".into(),
-            result: serde_json::json!({
-                "action": {
-                    "type": "open_page",
-                    "url": "https://rusecure.fifa.com/fifa-world-ranking/men"
-                }
-            }),
-        });
-
-        assert_eq!(app.transcript[0].1, "Opened rusecure.fifa.com · 0s");
     }
 
     #[test]
@@ -4421,7 +4073,6 @@ mod tests {
             "Queue next turn",
             "Cancel",
             "Picker",
-            "Approval",
             "Context: 1500 / 6000",
             "Input: 1234",
             "Cached input: 1024",
@@ -4642,12 +4293,12 @@ mod tests {
     #[test]
     fn fenced_code_does_not_stack_with_transcript_block_separators() {
         let adjacent_blocks = [
-            ("tool", "before", "patch", "after"),
-            ("patch", "before", "reasoning_summary", "after"),
+            ("tool", "before", "tool", "after"),
+            ("tool", "before", "reasoning_summary", "after"),
             ("reasoning_summary", "before", "turn_end", "after"),
             ("turn_end", "before", "tool", "after"),
         ];
-        for role in ["you", "phi", "processes", "reasoning_summary"] {
+        for role in ["you", "phi", "phi", "reasoning_summary"] {
             for (before_role, before, after_role, after) in adjacent_blocks {
                 let mut app = app();
                 app.push_transcript(before_role, before);
@@ -4683,7 +4334,7 @@ mod tests {
 
     #[test]
     fn non_user_fenced_code_at_markdown_content_edges_has_no_outer_padding() {
-        for role in ["phi", "processes", "reasoning_summary"] {
+        for role in ["phi", "phi", "reasoning_summary"] {
             let mut lines = Vec::new();
             push_message(&mut lines, role, "```text\ncode\n```\n\nafter", 30);
             let rendered = trimmed(&lines);
@@ -4888,47 +4539,6 @@ mod tests {
             .find(|span| span.content.contains("let value"))
             .unwrap();
         assert_eq!(content.style.fg, Some(Color::Rgb(190, 190, 185)));
-    }
-
-    #[test]
-    fn renders_process_list_as_highlighted_shell_commands() {
-        let mut lines = Vec::new();
-        push_message(
-            &mut lines,
-            "processes",
-            "## Background processes\n\n• **Running for 2m 13s**\n\n```bash\nwhile true; do echo hi; done\n```",
-            80,
-        );
-
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.to_string().contains("Background processes"))
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.to_string().contains("Running for 2m 13s"))
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.to_string().contains("• Running for 2m 13s"))
-        );
-        let command = lines
-            .iter()
-            .find(|line| line.to_string().contains("while true"))
-            .unwrap();
-        assert_eq!(command.style.bg, None);
-        assert_eq!(command.spans.first().unwrap().style.bg, None);
-        assert_eq!(command.spans.last().unwrap().style.bg, None);
-        assert_eq!(command.spans.first().unwrap().content, "  ");
-        assert_eq!(command.spans.last().unwrap().content, "  ");
-        assert_eq!(command.spans[1].content, "  ");
-        assert_eq!(command.spans[1].style.bg, None);
-        assert!(command.to_string().starts_with("    while true"));
-        assert!(command.spans.iter().all(|span| span.style.bg.is_none()));
-        assert!(command.spans.iter().any(|span| span.style.fg.is_some()));
     }
 
     #[test]
@@ -5257,22 +4867,6 @@ mod tests {
     }
 
     #[test]
-    fn formats_shell_command_and_indented_output() {
-        let command = display_command(&serde_json::json!({
-            "cmd": "rg \"hello world\" src"
-        }));
-        assert_eq!(command, "rg \"hello world\" src");
-        let mut lines = Vec::new();
-        push_tool(&mut lines, &format!("Ran `{command}`\n\nmatch\nsecond"), 40);
-        assert!(lines[0].to_string().starts_with("• Ran `rg"));
-        assert_eq!(lines[0].spans[0].style.fg, Some(Color::Green));
-        assert_eq!(lines[1].to_string(), "");
-        assert_eq!(lines[2].to_string(), "  └ match");
-        assert_eq!(lines[3].to_string(), "    second");
-        assert_eq!(lines[2].style.fg, Some(Color::Rgb(125, 125, 122)));
-    }
-
-    #[test]
     fn leaves_one_blank_line_between_tool_calls() {
         let mut lines = Vec::new();
         push_transcript_block(
@@ -5299,69 +4893,7 @@ mod tests {
     }
 
     #[test]
-    fn streams_shell_output_without_repeating_it_on_completion() {
-        let mut app = app();
-        app.on_runtime(RuntimeEvent::ToolStarted {
-            call_id: "shell".into(),
-            name: "exec_command".into(),
-            arguments: serde_json::json!({ "cmd": "printf hello" }),
-        });
-        app.on_runtime(RuntimeEvent::ToolOutput {
-            call_id: "shell".into(),
-            name: "exec_command".into(),
-            content: "hello".into(),
-        });
-        app.on_runtime(RuntimeEvent::ToolCompleted {
-            call_id: "shell".into(),
-            name: "exec_command".into(),
-            result: serde_json::json!({
-                "exit_code": 0,
-                "stdout": "hello",
-                "stderr": "",
-                "session_id": null
-            }),
-        });
-
-        assert_eq!(app.transcript[0].1, "Ran `printf hello`\n\nhello");
-    }
-
-    #[test]
-    fn compacts_shell_output_to_its_first_and_last_two_lines() {
-        assert_eq!(
-            compact_shell_output("one\ntwo\nthree\nfour"),
-            "one\ntwo\nthree\nfour"
-        );
-        assert_eq!(
-            compact_shell_output("one\ntwo\nthree\nfour\nfive\n"),
-            "one\ntwo\n… (+ 1 line)\nfour\nfive"
-        );
-
-        let mut rendered = Vec::new();
-        push_tool(
-            &mut rendered,
-            "Ran `many-lines`\n\none\ntwo\n… (+ 2 lines)\nfive\nsix",
-            40,
-        );
-        assert_eq!(rendered[4].to_string(), "    … (+ 2 lines)");
-        assert_eq!(rendered[4].style.fg, Some(Color::Rgb(125, 125, 122)));
-
-        assert_eq!(truncate_middle_width("abcdefghijk", 5), "ab…jk");
-        let mut single_long_line = Vec::new();
-        push_tool(
-            &mut single_long_line,
-            &format!("Ran `json`\n\n{}", "x".repeat(200)),
-            40,
-        );
-        assert_eq!(single_long_line.len(), 3);
-        assert_eq!(
-            UnicodeWidthStr::width(single_long_line[2].to_string().as_str()),
-            40
-        );
-        assert!(single_long_line[2].to_string().contains('…'));
-    }
-
-    #[test]
-    fn normalizes_process_errors() {
+    fn normalizes_tool_errors() {
         let result = serde_json::json!({
             "error": "command failed",
             "stdout": "ignored output",
@@ -5370,11 +4902,10 @@ mod tests {
 
         assert_eq!(raw_process_result(&result), "command failed");
         assert_eq!(tool_result(&result), "command failed");
-        assert_eq!(shell_result(&result), "command failed");
     }
 
     #[test]
-    fn joins_process_stdout_and_stderr() {
+    fn joins_tool_stdout_and_stderr() {
         let result = serde_json::json!({
             "exit_code": 1,
             "stdout": "standard output\n",
@@ -5386,11 +4917,10 @@ mod tests {
             "standard output\nstandard error"
         );
         assert_eq!(tool_result(&result), "standard output\nstandard error");
-        assert_eq!(shell_result(&result), "standard output\nstandard error");
     }
 
     #[test]
-    fn leaves_empty_process_output_empty() {
+    fn leaves_empty_tool_output_empty() {
         let result = serde_json::json!({
             "stdout": " \n",
             "stderr": ""
@@ -5398,11 +4928,10 @@ mod tests {
 
         assert_eq!(raw_process_result(&result), "");
         assert_eq!(tool_result(&result), "");
-        assert_eq!(shell_result(&result), "");
     }
 
     #[test]
-    fn falls_back_to_nonzero_process_exit_code() {
+    fn falls_back_to_nonzero_tool_exit_code() {
         let result = serde_json::json!({
             "exit_code": 7,
             "stdout": "",
@@ -5411,265 +4940,6 @@ mod tests {
 
         assert_eq!(raw_process_result(&result), "Exited with code 7");
         assert_eq!(tool_result(&result), "Exited with code 7");
-        assert_eq!(shell_result(&result), "Exited with code 7");
-    }
-
-    #[test]
-    fn compacts_streaming_exec_and_process_poll_output_incrementally() {
-        for (name, arguments, heading) in [
-            (
-                "exec_command",
-                serde_json::json!({ "cmd": "many-lines" }),
-                "Ran `many-lines`",
-            ),
-            (
-                "write_stdin",
-                serde_json::json!({ "session_id": 7, "chars": "" }),
-                "Checked background process",
-            ),
-        ] {
-            let mut app = app();
-            app.on_runtime(RuntimeEvent::ToolStarted {
-                call_id: name.into(),
-                name: name.into(),
-                arguments,
-            });
-            app.on_runtime(RuntimeEvent::ToolOutput {
-                call_id: name.into(),
-                name: name.into(),
-                content: "one\ntwo\nthree\n".into(),
-            });
-            app.on_runtime(RuntimeEvent::ToolOutput {
-                call_id: name.into(),
-                name: name.into(),
-                content: "four\nfive\nsix".into(),
-            });
-            assert_eq!(
-                app.transcript[0].1,
-                format!("{heading}\n\none\ntwo\n… (+ 2 lines)\nfive\nsix")
-            );
-
-            app.on_runtime(RuntimeEvent::ToolOutput {
-                call_id: name.into(),
-                name: name.into(),
-                content: " continued\nseven".into(),
-            });
-            assert_eq!(
-                app.transcript[0].1,
-                format!("{heading}\n\none\ntwo\n… (+ 3 lines)\nsix continued\nseven")
-            );
-        }
-    }
-
-    #[test]
-    fn compacts_shell_output_that_arrives_only_on_completion() {
-        let mut app = app();
-        app.on_runtime(RuntimeEvent::ToolStarted {
-            call_id: "shell".into(),
-            name: "exec_command".into(),
-            arguments: serde_json::json!({ "cmd": "many-lines" }),
-        });
-        app.on_runtime(RuntimeEvent::ToolCompleted {
-            call_id: "shell".into(),
-            name: "exec_command".into(),
-            result: serde_json::json!({
-                "exit_code": 0,
-                "stdout": "one\ntwo\nthree\nfour\nfive\nsix\n",
-                "stderr": "",
-                "session_id": null
-            }),
-        });
-        assert_eq!(
-            app.transcript[0].1,
-            "Ran `many-lines`\n\none\ntwo\n… (+ 2 lines)\nfive\nsix"
-        );
-    }
-
-    #[test]
-    fn routes_concurrent_shell_output_to_its_own_block() {
-        let mut app = app();
-        for (call_id, cmd) in [("first", "printf first"), ("second", "printf second")] {
-            app.on_runtime(RuntimeEvent::ToolStarted {
-                call_id: call_id.into(),
-                name: "exec_command".into(),
-                arguments: serde_json::json!({ "cmd": cmd }),
-            });
-        }
-        app.on_runtime(RuntimeEvent::ToolOutput {
-            call_id: "first".into(),
-            name: "exec_command".into(),
-            content: "first".into(),
-        });
-        app.on_runtime(RuntimeEvent::ToolOutput {
-            call_id: "second".into(),
-            name: "exec_command".into(),
-            content: "second".into(),
-        });
-
-        assert!(app.transcript[0].1.ends_with("\n\nfirst"));
-        assert!(app.transcript[1].1.ends_with("\n\nsecond"));
-    }
-
-    #[test]
-    fn displays_model_process_listing() {
-        let mut app = app();
-        app.on_runtime(RuntimeEvent::ToolStarted {
-            call_id: "processes".into(),
-            name: "list_processes".into(),
-            arguments: serde_json::json!({}),
-        });
-        app.on_runtime(RuntimeEvent::ToolCompleted {
-            call_id: "processes".into(),
-            name: "list_processes".into(),
-            result: serde_json::json!({
-                "processes": [{
-                    "session_id": 4,
-                    "command": "cargo test",
-                    "status": "running",
-                    "elapsed_ms": 2_000
-                }]
-            }),
-        });
-
-        assert_eq!(
-            app.transcript[0].1,
-            "Checked background processes · 0s\n\nRunning for 2s · cargo test"
-        );
-    }
-
-    #[test]
-    fn process_poll_hides_internal_session_id() {
-        let mut app = app();
-        app.on_runtime(RuntimeEvent::ToolStarted {
-            call_id: "poll".into(),
-            name: "write_stdin".into(),
-            arguments: serde_json::json!({ "session_id": 7, "chars": "" }),
-        });
-        app.on_runtime(RuntimeEvent::ToolCompleted {
-            call_id: "poll".into(),
-            name: "write_stdin".into(),
-            result: serde_json::json!({
-                "session_id": 7,
-                "exit_code": null,
-                "stdout": "",
-                "stderr": ""
-            }),
-        });
-
-        assert_eq!(
-            app.transcript[0].1,
-            "Checked background process\n\nStill running"
-        );
-        assert!(!app.transcript[0].1.contains('7'));
-    }
-
-    #[test]
-    fn process_termination_hides_internal_session_id() {
-        let mut app = app();
-        app.on_runtime(RuntimeEvent::ToolStarted {
-            call_id: "terminate".into(),
-            name: "terminate_process".into(),
-            arguments: serde_json::json!({ "session_id": 7 }),
-        });
-        app.on_runtime(RuntimeEvent::ToolCompleted {
-            call_id: "terminate".into(),
-            name: "terminate_process".into(),
-            result: serde_json::json!({
-                "session_id": 7,
-                "status": "terminated",
-                "signal": "SIGINT",
-                "exit_code": null
-            }),
-        });
-
-        assert_eq!(
-            app.transcript[0].1,
-            "Stopped background process · 0s\n\nSIGINT"
-        );
-        assert!(!app.transcript[0].1.contains('7'));
-    }
-
-    #[test]
-    fn renders_workflow_launch_with_its_name() {
-        let mut app = app();
-        app.on_runtime(RuntimeEvent::ToolStarted {
-            call_id: "workflow".into(),
-            name: "Workflow".into(),
-            arguments: serde_json::json!({ "name": "review" }),
-        });
-        assert_eq!(app.transcript[0].1, "Starting workflow `review`");
-
-        app.on_runtime(RuntimeEvent::ToolCompleted {
-            call_id: "workflow".into(),
-            name: "Workflow".into(),
-            result: serde_json::json!({
-                "workflow": "review",
-                "task_id": "task-1",
-                "status": "async_launched"
-            }),
-        });
-        assert_eq!(
-            app.transcript[0].1,
-            "Started workflow `review` · 0s\n\nRunning in background"
-        );
-
-        app.on_runtime(RuntimeEvent::ToolStarted {
-            call_id: "output".into(),
-            name: "TaskOutput".into(),
-            arguments: serde_json::json!({ "task_id": "task-1" }),
-        });
-        assert_eq!(app.transcript[1].1, "Checking workflow `review`");
-    }
-
-    #[test]
-    fn renders_running_workflow_phase_and_agent_progress() {
-        let rendered = workflow_tool_result(
-            "TaskOutput",
-            &serde_json::json!({
-                "workflow": "review",
-                "status": "running",
-                "state": {},
-                "summary": {
-                    "phase": "Reviewing tests",
-                    "latestLog": "Reviewed 4 of 10 files",
-                    "agents": {
-                        "started": 6,
-                        "running": 2,
-                        "completed": 4,
-                        "failed": 0
-                    }
-                }
-            }),
-            Duration::from_secs(15),
-        );
-        assert_eq!(
-            rendered,
-            "Workflow `review` still running · 15s\n\nPhase: Reviewing tests\nAgents: 2 running · 4 completed\nLatest: Reviewed 4 of 10 files"
-        );
-    }
-
-    #[test]
-    fn renders_completed_workflow_total_duration() {
-        let rendered = workflow_tool_result(
-            "TaskOutput",
-            &serde_json::json!({
-                "workflow": "review",
-                "status": "completed",
-                "state": {
-                    "startedAt": 1_000,
-                    "completedAt": 63_000
-                },
-                "summary": {
-                    "phase": "Final review",
-                    "agents": { "completed": 3 }
-                }
-            }),
-            Duration::ZERO,
-        );
-        assert_eq!(
-            rendered,
-            "Workflow `review` completed · 1m 2s\n\nPhase: Final review\nAgents: 3 completed"
-        );
     }
 
     #[test]
@@ -5732,7 +5002,7 @@ mod tests {
         let mut fallback_app = app();
         fallback_app
             .transcript
-            .push(("patch".into(), "Updated file".into()));
+            .push(("tool".into(), "Updated file".into()));
         fallback_app.on_runtime(RuntimeEvent::Finished {
             content: "Fallback final answer".into(),
         });
@@ -5849,7 +5119,7 @@ mod tests {
     #[test]
     fn markdown_list_layout_is_shared_and_stable_when_cached() {
         let content = "- an item that wraps across lines";
-        for role in ["you", "phi", "processes"] {
+        for role in ["you", "phi", "phi"] {
             let mut lines = Vec::new();
             push_message(&mut lines, role, content, 18);
             let expected = if role == "you" {
@@ -5893,7 +5163,7 @@ mod tests {
         let mut app = app();
         app.push_transcript("phi", "before\n\n- item\n\n```text\ncode\n```");
         app.push_transcript("tool", "Ran `test`");
-        app.push_transcript("patch", "Updated file");
+        app.push_transcript("tool", "Updated file");
         app.push_transcript("reasoning_summary", "1. reason");
         app.push_transcript("turn_end", "done");
 
@@ -6066,33 +5336,6 @@ mod tests {
             .await;
     }
 
-    #[tokio::test]
-    async fn compact_command_starts_runtime_compaction() {
-        tokio::task::LocalSet::new()
-            .run_until(async {
-                let mut app = app();
-                app.composer.text = "/compact".into();
-                app.submit();
-                assert!(app.handle.is_some());
-                assert!(app.command_task.is_none());
-                assert_eq!(app.status, "compacting");
-                assert!(!app.transcript.iter().any(|(role, _)| role == "you"));
-            })
-            .await;
-    }
-
-    #[test]
-    fn compact_command_rejects_arguments_locally() {
-        let mut app = app();
-        app.composer.text = "/compact now".into();
-        app.submit();
-        assert!(app.handle.is_none());
-        assert_eq!(
-            app.transcript.last().unwrap(),
-            &("error".into(), "usage: /compact".into())
-        );
-    }
-
     #[test]
     fn new_session_command_clears_chat_state() {
         let mut app = app();
@@ -6154,6 +5397,40 @@ mod tests {
 
         app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(app.picker, Some(Picker::ServiceTier { .. })));
+    }
+
+    #[test]
+    fn completed_model_picker_submits_all_provider_settings() {
+        assert_eq!(
+            model_selection_invocation("test/model".into(), "high".into(), "fast".into()),
+            CommandInvocation {
+                name: "model".into(),
+                arguments: "test/model high fast".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn model_command_keeps_the_live_plugin_catalog() {
+        let mut app = app();
+        app.on_command(Ok(CommandExecution {
+            session_id: "session".into(),
+            content: "Model selected.".into(),
+            role: "note".into(),
+            catalog: CommandCatalog {
+                commands: Vec::new(),
+                models: Vec::new(),
+                selected_model: Some("test/model".into()),
+                selected_reasoning: Some("high".into()),
+                selected_service_tier: Some("fast".into()),
+            },
+            action: CommandAction::Display,
+        }));
+
+        assert_eq!(app.catalog.models.len(), 1);
+        assert_eq!(app.catalog.models[0].id, "test/model");
+        assert_eq!(app.catalog.selected_reasoning.as_deref(), Some("high"));
+        assert_eq!(app.catalog.selected_service_tier.as_deref(), Some("fast"));
     }
 
     #[test]
@@ -6362,45 +5639,6 @@ mod tests {
     fn picker_is_anchored_directly_above_composer() {
         let composer = Rect::new(0, 20, 80, 3);
         assert_eq!(picker_area(composer, 8), Rect::new(0, 12, 80, 8));
-    }
-
-    #[test]
-    fn approval_dialog_is_clamped_and_renders_on_narrow_terminals() {
-        for (width, height) in [(1, 1), (8, 3), (24, 4), (49, 8), (80, 10)] {
-            let terminal_area = Rect::new(0, 0, width, height);
-            let dialog = centered(terminal_area, width.min(60), height.min(8));
-            assert!(dialog.right() <= terminal_area.right());
-            assert!(dialog.bottom() <= terminal_area.bottom());
-            assert_eq!(dialog.width, width.min(60));
-            assert_eq!(dialog.height, height.min(8));
-
-            let mut app = app();
-            app.approval = Some(ApprovalPrompt {
-                name: "patch".into(),
-                detail: "patch: 240 characters across a deliberately narrow approval dialog".into(),
-            });
-            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
-            if height >= 3 {
-                let rendered = terminal
-                    .backend()
-                    .buffer()
-                    .content()
-                    .iter()
-                    .map(|cell| cell.symbol())
-                    .collect::<String>();
-                assert!(rendered.contains(if width >= 19 {
-                    "[y] yes   [n] no"
-                } else if width >= 9 {
-                    "[y] [n]"
-                } else {
-                    "y/n"
-                }));
-                if width >= 24 && height >= 4 {
-                    assert!(rendered.contains("patch: 240"));
-                }
-            }
-        }
     }
 
     #[test]

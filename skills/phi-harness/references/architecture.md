@@ -1,31 +1,32 @@
 # Architecture
 
-Phi is a Rust-hosted agent harness whose behavior is composed in sandboxed Steel.
+Phi is a Rust-hosted JavaScript code-mode harness.
 
 ## Ownership
 
-- `phi-cli`: installed `phi` binary and non-TUI commands.
-- `phi-core`: trusted HTTP, secrets, filesystem, processes, sessions, plugins, skills, and policy storage.
-- `phi-protocol`: provider-neutral events, effects, tools, commands, and model metadata.
-- `phi-runtime`: frontend-neutral agent loop and active composition.
-- `phi-steel`: Steel VM, registries, validation, and policy execution.
+- `phi-cli`: installed CLI, TUI launch, status, doctor, config validation, run/resume, and RPC.
+- `phi-core`: Phi home, atomic storage, and durable sessions.
+- `phi-js`: trusted Deno-host supervision, JSONL RPC, fresh `deno_core` isolates, capability bridging, and external cancellation.
+- `phi-protocol`: frontend command and model metadata.
+- `phi-runtime`: provider-neutral agent loop, normalized history, host registry, steering, events, and model selection.
 - `phi-tui`: Ratatui frontend and transcript rendering.
-- `plugins/`: bundled convention-based plugin packages.
+- `plugins/`: bundled trusted JavaScript plugins.
 
-Rust owns mechanisms that require containment or reliability. Steel owns provider behavior, prompt assembly, tool routing, compaction policy, editor formats, commands, the agent loop, and optional argument-aware approval policy. Approval hooks return `allow`, `ask`, or `deny` plus frontend detail, but trusted Rust combines that result with CLI permissions, enforces the stricter decision, and executes capabilities only after authorization. Malformed or failing policy evaluation cannot fall through to execution.
+## Trust boundaries
+
+Each model `execute` call receives a fresh V8 context with modern JavaScript and promises. It has no module loader or ambient filesystem, network, environment, or subprocess API. Frozen namespaced globals call one internal async Rust op, which routes registered capabilities to the trusted plugin host. Only JSON-compatible results cross back.
+
+One persistent `deno -A` process per Phi process loads all configured plugins. Plugins are fully trusted and have normal user authority. Rust does not sandbox them, proxy their network calls, or manage their secrets.
 
 ## Turn lifecycle
 
-1. Resolve `config.scm` and the plugin packages it loads.
-2. Snapshot that composition and every installed plugin's conventional skills into a new durable session under `$PHI_HOME/sessions/<session-id>/`.
-3. Build a provider-neutral prompt from instructions, messages, and compatible tools.
-4. Let the selected provider plugin build and stream the request.
-5. Let Steel attach a typed execution route to each returned tool call, then execute the trusted capability, managed-process action, file edit, workflow action, config reload, or HTTP request in Rust.
-6. Feed results back until the policy finishes the turn.
-7. Compact after a completed model/tool cycle when the selected model threshold is crossed, immediately when the user runs `/compact`, or selectively when the model compacts closed context items.
+1. Materialize the versioned JS host, official plugins, and import map under `$PHI_HOME/builtins/<version>`.
+2. Load current `config.js`, perform protocol version handshake, validate plugins, reject capability/model collisions, and publish the registry.
+3. Build compact instructions from all registered capability metadata and send normalized history to the selected provider.
+4. The provider streams frontend-neutral text deltas and may request the single `execute` tool. Provider and plugin events cannot introduce other top-level tools.
+5. Create a fresh isolate, expose the registry as globals, run the JavaScript async function body, and route its internal capability promises through Rust to Deno.
+6. Persist the provider items, execute call, and result, then continue until the provider returns no tool call.
 
-## Active context
+Cancellation terminates synchronous infinite V8 execution and propagates an `AbortSignal` to pending plugin calls. Host death fails every in-flight call. The runtime may restart the host once, rebuild the registry, and never replays an uncertain operation.
 
-The active model-facing context is an ordered reduction over immutable session history. `context_mark` closes a raw `S*` span and starts a labeled one without requiring a plan. `context_inspect` reports fixed prompt tokens separately from ordered raw and summary items, plus persisted selective-compaction jobs. `context_compact` accepts only ordered, adjacent, closed items, reserves them against overlap, queues background summarization, and immediately returns an independent `J*` job ID. A provider response may contain multiple separate context calls: the policy preserves their IDs, processes them in returned order across ordinary-tool barriers, and lets disjoint jobs run concurrently while invalid or overlapping calls produce independent errors. Jobs may finish in any order; the runtime applies successful summaries at safe agent-loop boundaries and never rewrites an in-flight provider request. Each resulting `C*` summary records token sizes and nested provenance. `context_wait` waits for explicit IDs or for the set of jobs pending when the call begins, with immediate terminal results and clear per-call unknown-ID errors. Job lifecycle states are `queued`, `running`, `applied`, `failed`, `cancelled`, and `stale`; non-successful terminal states leave active items unchanged and release their reservations. Session resume cancels jobs whose workers no longer exist, and full compaction supersedes pending selective jobs. The current open item and fixed instructions/tools are not selectable. When `context_compact` is available, pressure notices are advisory at 25%, encouraged at 50%, and high priority at 75%; only the highest newly crossed band is emitted, and selective or automatic compaction recomputes the next threshold from the reduced pressure. Automatic compaction still handles unmarked histories and preserves a recent tool-safe tail. Selective or forced compaction changes only the active projection; `$PHI_HOME/sessions/*/events.jsonl` remains the durable raw record and records job lifecycle events for replay.
-
-Sessions use a flat durable home store. Workspace and temporary worktree paths are metadata and do not determine storage. Sessions preserve their original configuration, plugin sources, and plugin skill resources; changes apply to new or reloaded sessions, not already-open ones.
+OpenAI server-managed compaction is provider behavior. Phi does not run a local context compactor.

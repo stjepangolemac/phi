@@ -1,0 +1,44 @@
+{
+  "environment": {
+    "rustProcessRssKiB": 24768,
+    "denoHostRssKiB": 47312,
+    "hostStartupMs": 24.913458
+  },
+  "promptSchemaTokensEstimated": {
+    "directCapabilities": 419,
+    "codeModeExecute": 41
+  },
+  "atomic": {
+    "direct": {
+      "completionRate": 1.0,
+      "retries": 0,
+      "latencyMs": 0.706167,
+      "totalContextTokensEstimated": 2514
+    },
+    "codeMode": {
+      "completionRate": 1.0,
+      "retries": 0,
+      "latencyMs": 32.152791,
+      "totalContextTokensEstimated": 2153
+    }
+  },
+  "fanout": {
+    "calls": 8,
+    "direct": {
+      "completionRate": 1.0,
+      "retries": 0,
+      "latencyMs": 4.464792,
+      "totalContextTokensEstimated": 17179
+    },
+    "codeMode": {
+      "completionRate": 1.0,
+      "retries": 0,
+      "latencyMs": 3.168291,
+      "totalContextTokensEstimated": 94
+    }
+  },
+  "notes": [
+    "Token counts use the conventional serialized-bytes divided by four estimate.",
+    "Memory is resident size after both workloads; no execution limits are enabled."
+  ]
+}

@@ -1,0 +1,330 @@
+const RESPONSES_URL = "https://chatgpt.com/backend-api/codex/responses";
+const REFRESH_URL = "https://auth.openai.com/oauth/token";
+const CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
+
+function authPath() {
+  const home = Deno.env.get("HOME");
+  if (!home) throw new Error("HOME is not set; cannot locate ~/.codex/auth.json");
+  return `${home}/.codex/auth.json`;
+}
+
+function jwtExpiresSoon(token) {
+  try {
+    const payload = token.split(".")[1];
+    if (!payload) return false;
+    const decoded = JSON.parse(
+      atob(payload.replaceAll("-", "+").replaceAll("_", "/")),
+    );
+    return typeof decoded.exp === "number" && decoded.exp <= Date.now() / 1000 + 60;
+  } catch {
+    return false;
+  }
+}
+
+async function loadAuth(signal) {
+  const path = authPath();
+  let auth;
+  try {
+    auth = JSON.parse(await Deno.readTextFile(path));
+  } catch {
+    throw new Error(
+      "OpenAI ChatGPT login not found. Sign in with Codex first so ~/.codex/auth.json exists.",
+    );
+  }
+  let accessToken = auth?.tokens?.access_token;
+  const accountId = auth?.tokens?.account_id;
+  if (!accessToken || !accountId) {
+    throw new Error(
+      "OpenAI ChatGPT login is incomplete. Sign in with Codex again to refresh ~/.codex/auth.json.",
+    );
+  }
+  if (jwtExpiresSoon(accessToken)) {
+    const refreshToken = auth?.tokens?.refresh_token;
+    if (!refreshToken) {
+      throw new Error("OpenAI ChatGPT login expired. Sign in with Codex again.");
+    }
+    const response = await fetch(REFRESH_URL, {
+      method: "POST",
+      signal,
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: refreshToken,
+        client_id: CLIENT_ID,
+      }),
+    });
+    if (!response.ok) {
+      throw new Error("OpenAI ChatGPT login expired. Sign in with Codex again.");
+    }
+    const refreshed = await response.json();
+    auth.tokens.access_token = refreshed.access_token;
+    if (refreshed.refresh_token) auth.tokens.refresh_token = refreshed.refresh_token;
+    const temporary = `${path}.phi-${crypto.randomUUID()}`;
+    await Deno.writeTextFile(temporary, `${JSON.stringify(auth, null, 2)}\n`, {
+      mode: 0o600,
+    });
+    await Deno.rename(temporary, path);
+    accessToken = refreshed.access_token;
+  }
+  return { accessToken, accountId };
+}
+
+function inputItems(messages) {
+  const calls = new Set(
+    messages
+      .filter((message) => message.kind === "tool_call")
+      .map((message) => message.callId ?? message.call_id),
+  );
+  const results = new Set(
+    messages
+      .filter((message) => message.kind === "tool_result")
+      .map((message) => message.callId ?? message.call_id),
+  );
+  return messages.flatMap((message) => {
+    if (message.kind === "message") {
+      return [{
+        type: "message",
+        role: message.role,
+        content: [{
+          type: message.role === "assistant" ? "output_text" : "input_text",
+          text: message.content,
+        }],
+      }];
+    }
+    if (message.kind === "notification") {
+      return [{
+        type: "message",
+        role: "developer",
+        content: [{ type: "input_text", text: message.content }],
+      }];
+    }
+    const callId = message.callId ?? message.call_id;
+    if (message.kind === "tool_call" && results.has(callId)) {
+      return [{
+        type: "function_call",
+        call_id: callId,
+        name: message.name,
+        arguments: message.arguments,
+      }];
+    }
+    if (message.kind === "tool_result" && calls.has(callId)) {
+      return [{
+        type: "function_call_output",
+        call_id: callId,
+        output: message.content,
+      }];
+    }
+    if (message.kind === "provider_item" && message.provider === "openai") {
+      return [message.item];
+    }
+    return [];
+  });
+}
+
+async function readSse(response, onEvent) {
+  if (!response.ok) {
+    const detail = await response.text();
+    if (response.status === 401 || response.status === 403) {
+      throw new Error("OpenAI ChatGPT login was rejected. Sign in with Codex again.");
+    }
+    throw new Error(`OpenAI Responses request failed (${response.status}): ${detail}`);
+  }
+  if (!response.body) throw new Error("OpenAI Responses stream has no body");
+  const decoder = new TextDecoder();
+  let buffered = "";
+  for await (const chunk of response.body) {
+    buffered += decoder.decode(chunk, { stream: true }).replaceAll("\r\n", "\n");
+    while (true) {
+      const boundary = buffered.indexOf("\n\n");
+      if (boundary < 0) break;
+      const frame = buffered.slice(0, boundary);
+      buffered = buffered.slice(boundary + 2);
+      const data = frame
+        .split("\n")
+        .filter((line) => line.startsWith("data:"))
+        .map((line) => line.slice(5).trimStart())
+        .join("\n");
+      if (data && data !== "[DONE]") onEvent(JSON.parse(data));
+    }
+  }
+}
+
+function executeTool() {
+  return {
+    type: "function",
+    name: "execute",
+    description:
+      "Run JavaScript in a fresh isolate. The code must be JavaScript, never shell syntax. Call registered globals inside it for every external action, for example await web.search({query: \"...\"}) or await process.exec({command: \"...\"}), then return compact JSON.",
+    strict: true,
+    parameters: {
+      type: "object",
+      properties: {
+        code: {
+          type: "string",
+          description:
+            "JavaScript statements forming an async function body. Use process.exec({command}) from JavaScript when a shell command is needed.",
+        },
+      },
+      required: ["code"],
+      additionalProperties: false,
+    },
+  };
+}
+
+async function responsesRequest(body, { signal, emit }) {
+  const auth = await loadAuth(signal);
+  const response = await fetch(RESPONSES_URL, {
+    method: "POST",
+    signal,
+    headers: {
+      authorization: `Bearer ${auth.accessToken}`,
+      "chatgpt-account-id": auth.accountId,
+      "content-type": "application/json",
+      originator: "codex_cli_rs",
+      "user-agent": "phi/0.1.0",
+    },
+    body: JSON.stringify(body),
+  });
+  const completed = [];
+  const output = [];
+  const toolCalls = [];
+  let usage = null;
+  await readSse(response, (event) => {
+    if (event.type === "response.output_text.delta") {
+      emit?.("model_delta", event.delta);
+    } else if (event.type === "response.reasoning_summary_text.delta") {
+      emit?.("reasoning_delta", event.delta);
+    }
+    if (event.type === "response.output_item.done" && event.item) {
+      completed.push(event.item);
+      if (event.item.type === "message") {
+        const text = (event.item.content ?? []).map((part) => part.text ?? "").join("");
+        if (text) output.push(text);
+      } else if (event.item.type === "function_call") {
+        toolCalls.push({
+          callId: event.item.call_id,
+          name: event.item.name,
+          arguments: event.item.arguments,
+        });
+      }
+    }
+    if (event.type === "response.completed") usage = event.response?.usage ?? null;
+  });
+  return { completed, output: output.join(""), toolCalls, usage };
+}
+
+function model(id, description, defaultReasoning) {
+  return {
+    id,
+    label: id,
+    description,
+    provider: "openai",
+    contextWindow: 272000,
+    defaultReasoning,
+    reasoning: ["low", "medium", "high", "xhigh", "max"],
+    defaultServiceTier: "default",
+    serviceTiers: ["default", "fast"],
+    capabilities: ["web.search"],
+    contextManagement: [{ type: "compaction" }],
+  };
+}
+
+export default function openaiPlugin() {
+  return {
+    name: "openai",
+    models: [
+      model("gpt-5.6-luna", "Cost-sensitive, high-volume workloads.", "low"),
+      model("gpt-5.6-terra", "Balances intelligence and cost.", "medium"),
+      model("gpt-5.6-sol", "Complex reasoning and coding.", "medium"),
+    ],
+    providers: [{
+      name: "openai",
+      async generate(params, context) {
+        const body = {
+          model: params.model,
+          instructions: params.instructions,
+          input: inputItems(params.messages ?? []),
+          tools: [executeTool()],
+          tool_choice: "auto",
+          parallel_tool_calls: true,
+          prompt_cache_key: params.sessionId,
+          reasoning: {
+            effort: params.reasoning ?? context.model.defaultReasoning,
+            context: "all_turns",
+          },
+          context_management: context.model.contextManagement,
+          store: false,
+          stream: true,
+          include: ["reasoning.encrypted_content", "web_search_call.action.sources"],
+        };
+        if (params.serviceTier === "fast") body.service_tier = "priority";
+        if (params.outputSchema) {
+          body.text = {
+            format: {
+              type: "json_schema",
+              name: "phi_output",
+              strict: true,
+              schema: params.outputSchema,
+            },
+          };
+        }
+        const result = await responsesRequest(body, context);
+        return {
+          output: result.output,
+          toolCalls: result.toolCalls,
+          usage: result.usage,
+          messages: result.completed.flatMap((item) => {
+            if (["reasoning", "compaction", "web_search_call"].includes(item.type)) {
+              return [{ kind: "provider_item", provider: "openai", item }];
+            }
+            if (item.type === "message") {
+              return [{
+                kind: "message",
+                role: "assistant",
+                content: (item.content ?? []).map((part) => part.text ?? "").join(""),
+              }];
+            }
+            return [];
+          }),
+        };
+      },
+    }],
+    capabilities: [{
+      name: "web.search",
+      signature: "web.search({ query })",
+      description: "Search the live web with OpenAI hosted search and return a cited answer.",
+      returns: "{ answer }.",
+      errors: "Fails when query is absent, ChatGPT login is unavailable, or OpenAI rejects the request.",
+      async run({ query }, context) {
+        if (typeof query !== "string" || query.length === 0) {
+          throw new Error("query must be a non-empty string");
+        }
+        const selected = context.models.get(context.config.model ?? "gpt-5.6-luna");
+        const result = await responsesRequest({
+          model: selected.id,
+          instructions:
+            "Search the web for the requested information. Return a concise answer with clickable source links.",
+          input: [{
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: query }],
+          }],
+          tools: [{ type: "web_search" }],
+          tool_choice: "auto",
+          reasoning: {
+            effort: context.config.reasoning ?? selected.defaultReasoning,
+            context: "all_turns",
+          },
+          context_management: selected.contextManagement,
+          store: false,
+          stream: true,
+          include: ["web_search_call.action.sources"],
+        }, {
+          ...context,
+          emit: undefined,
+        });
+        return { answer: result.output };
+      },
+    }],
+  };
+}
