@@ -153,12 +153,22 @@ export default function processPlugin() {
       },
       {
         name: "process.poll",
-        signature: "process.poll({ jobId, cursor? })",
-        description: "Check a background command and read output produced after an optional cursor.",
+        signature: "process.poll({ jobId, cursor?, waitMs? })",
+        description: "Wait up to 5000ms by default for a background command, then read output produced after an optional cursor. Pass waitMs: 0 to check immediately.",
         returns: "{ jobId, status, stdout, stderr, cursor, success?, exitCode? }.",
-        errors: "Fails when the job is unknown or the cursor is invalid.",
-        run({ jobId, cursor }) {
-          return result(requireJob(jobId), cursor);
+        errors: "Fails when the job is unknown, the cursor is invalid, or waitMs is not a non-negative integer.",
+        async run({ jobId, cursor, waitMs = 5000 }) {
+          const job = requireJob(jobId);
+          if (!Number.isSafeInteger(waitMs) || waitMs < 0) {
+            throw new Error("waitMs must be a non-negative integer");
+          }
+          if (job.status === "running" && waitMs > 0) {
+            await Promise.race([
+              job.completion,
+              new Promise((resolve) => setTimeout(resolve, waitMs)),
+            ]);
+          }
+          return result(job, cursor);
         },
       },
       {

@@ -668,7 +668,7 @@ async fn run(
             bail!("cancelled");
         }
         while let Ok(notification) = host_notifications.try_recv() {
-            record_background_notification(
+            let _ = record_background_notification(
                 notification,
                 session.id(),
                 &mut background_jobs,
@@ -778,6 +778,7 @@ async fn run(
             // the model turn finishes. The TUI deliberately retains the Handle
             // while background jobs exist, so late process notifications must be
             // delivered through the same event channel.
+            let mut deferred_steering = Vec::new();
             loop {
                 tokio::select! {
                     _ = cancellation.cancelled() => bail!("cancelled"),
@@ -788,22 +789,10 @@ async fn run(
                         if messages.is_empty() {
                             continue;
                         }
-                        send(
-                            events,
-                            RuntimeEvent::QueuedMessagesInjected {
-                                contents: messages.clone(),
-                            },
-                        )?;
-                        for content in messages {
-                            append_user_message(&session, &mut state, events, content)?;
-                        }
-                        send(
-                            events,
-                            RuntimeEvent::ActivityChanged {
-                                activity: "working".into(),
-                            },
-                        )?;
-                        break;
+                        // There is no active model/tool boundary to steer while we
+                        // wait for a background job. Keep the messages visibly
+                        // queued and inject them with the completion continuation.
+                        deferred_steering.extend(messages);
                     }
                     notification = host_notifications.recv() => {
                         let notification = match notification {
@@ -811,7 +800,7 @@ async fn run(
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
                         };
-                        record_background_notification(
+                        let outcome = record_background_notification(
                             notification,
                             session.id(),
                             &mut background_jobs,
@@ -819,12 +808,31 @@ async fn run(
                             &session,
                             events,
                         )?;
+                        if outcome == BackgroundNotificationOutcome::Completed {
+                            if !deferred_steering.is_empty() {
+                                send(
+                                    events,
+                                    RuntimeEvent::QueuedMessagesInjected {
+                                        contents: deferred_steering.clone(),
+                                    },
+                                )?;
+                                for content in deferred_steering.drain(..) {
+                                    append_user_message(&session, &mut state, events, content)?;
+                                }
+                            }
+                            state.messages.append(&mut background_messages);
+                            session.save_state(&serde_json::to_string(&state)?)?;
+                            send(
+                                events,
+                                RuntimeEvent::ActivityChanged {
+                                    activity: "working".into(),
+                                },
+                            )?;
+                            break;
+                        }
                         if !background_messages.is_empty() {
                             state.messages.append(&mut background_messages);
                             session.save_state(&serde_json::to_string(&state)?)?;
-                        }
-                        if background_jobs.is_empty() {
-                            return Ok(());
                         }
                     }
                 }
@@ -879,7 +887,7 @@ async fn run(
                     }
                     notification = host_notifications.recv() => {
                         if let Ok(notification) = notification {
-                            record_background_notification(
+                            let _ = record_background_notification(
                                 notification,
                                 session.id(),
                                 &mut background_jobs,
@@ -1050,6 +1058,13 @@ fn host_runtime_event(name: &str, value: Value) -> Option<RuntimeEvent> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackgroundNotificationOutcome {
+    Ignored,
+    Started,
+    Completed,
+}
+
 fn record_background_notification(
     notification: HostNotification,
     session_id: &str,
@@ -1057,9 +1072,9 @@ fn record_background_notification(
     messages: &mut Vec<Value>,
     session: &phi_core::session::Session,
     events: &mpsc::UnboundedSender<RuntimeEvent>,
-) -> Result<()> {
+) -> Result<BackgroundNotificationOutcome> {
     if notification.value["sessionId"].as_str() != Some(session_id) {
-        return Ok(());
+        return Ok(BackgroundNotificationOutcome::Ignored);
     }
     let job_id = notification.value["jobId"]
         .as_str()
@@ -1070,13 +1085,14 @@ fn record_background_notification(
         .unwrap_or_default()
         .to_owned();
     if job_id.is_empty() {
-        return Ok(());
+        return Ok(BackgroundNotificationOutcome::Ignored);
     }
-    match notification.name.as_str() {
+    let outcome = match notification.name.as_str() {
         "process.backgrounded" if jobs.insert(job_id.clone()) => {
             let event = RuntimeEvent::BackgroundStarted { job_id, command };
             session.append(&event)?;
             send(events, event)?;
+            BackgroundNotificationOutcome::Started
         }
         "process.completed" if jobs.remove(&job_id) => {
             let success = notification.value["success"].as_bool().unwrap_or(false);
@@ -1096,10 +1112,11 @@ fn record_background_notification(
                     "Background command {job_id} completed with exit code {exit_code}. +Call process.poll with its jobId to retrieve its final output. Command: {command}"
                 ),
             }));
+            BackgroundNotificationOutcome::Completed
         }
-        _ => {}
-    }
-    Ok(())
+        _ => BackgroundNotificationOutcome::Ignored,
+    };
+    Ok(outcome)
 }
 
 fn record_execution_event(
@@ -1456,5 +1473,69 @@ mod tests {
         assert!(!label.contains("private"));
         assert!(label.contains("<redacted>"));
         assert!(label.chars().count() < 100);
+    }
+
+    #[test]
+    fn background_notifications_classify_completion_for_runtime_wakeup() {
+        let root = tempfile::tempdir().unwrap();
+        let session = phi_core::session::Session::create(
+            root.path(),
+            &phi_core::session::SessionMetadata::default(),
+        )
+        .unwrap();
+        let (events, mut received) = mpsc::unbounded_channel();
+        let mut jobs = HashSet::new();
+        let mut messages = Vec::new();
+        let value = |completed| {
+            let mut value = json!({
+                "sessionId": session.id(),
+                "jobId": "job-test",
+                "command": "sleep 1"
+            });
+            if completed {
+                value["success"] = json!(true);
+                value["exitCode"] = json!(0);
+            }
+            value
+        };
+
+        let started = record_background_notification(
+            HostNotification {
+                name: "process.backgrounded".into(),
+                value: value(false),
+            },
+            session.id(),
+            &mut jobs,
+            &mut messages,
+            &session,
+            &events,
+        )
+        .unwrap();
+        assert_eq!(started, BackgroundNotificationOutcome::Started);
+        assert!(matches!(
+            received.try_recv().unwrap(),
+            RuntimeEvent::BackgroundStarted { .. }
+        ));
+
+        let completed = record_background_notification(
+            HostNotification {
+                name: "process.completed".into(),
+                value: value(true),
+            },
+            session.id(),
+            &mut jobs,
+            &mut messages,
+            &session,
+            &events,
+        )
+        .unwrap();
+        assert_eq!(completed, BackgroundNotificationOutcome::Completed);
+        assert!(jobs.is_empty());
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["kind"], "notification");
+        assert!(matches!(
+            received.try_recv().unwrap(),
+            RuntimeEvent::BackgroundCompleted { .. }
+        ));
     }
 }

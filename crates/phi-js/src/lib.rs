@@ -906,6 +906,50 @@ return results.map(result => result.status);
         assert_eq!(polled["status"], "completed");
         assert_eq!(polled["stdout"], "firstsecond");
         assert_eq!(polled["exitCode"], 0);
+
+        let waiting = host
+            .request(
+                "capability.call",
+                serde_json::json!({
+                    "name": "process.exec",
+                    "arguments": {
+                        "command": "sleep 0.05; printf waited",
+                        "backgroundAfterMs": 0
+                    },
+                    "context": { "id": "session-test" }
+                }),
+                &cancellation,
+            )
+            .await
+            .unwrap();
+        let waiting_job = waiting["jobId"].as_str().unwrap();
+        let immediate = host
+            .request(
+                "capability.call",
+                serde_json::json!({
+                    "name": "process.poll",
+                    "arguments": { "jobId": waiting_job, "waitMs": 0 },
+                    "context": { "id": "session-test" }
+                }),
+                &cancellation,
+            )
+            .await
+            .unwrap();
+        assert_eq!(immediate["status"], "running");
+        let waited = host
+            .request(
+                "capability.call",
+                serde_json::json!({
+                    "name": "process.poll",
+                    "arguments": { "jobId": waiting_job },
+                    "context": { "id": "session-test" }
+                }),
+                &cancellation,
+            )
+            .await
+            .unwrap();
+        assert_eq!(waited["status"], "completed");
+        assert_eq!(waited["stdout"], "waited");
     }
 
     #[tokio::test(flavor = "current_thread")]

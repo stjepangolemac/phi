@@ -909,14 +909,9 @@ impl App {
                     self.push_transcript("tool", content);
                 }
                 if self.background_jobs.is_empty() {
-                    self.handle = None;
-                    self.status = "ready".into();
-                    if !self.steering_queue.is_empty() {
-                        let messages = self.steering_queue.drain(..).collect();
-                        self.start_messages(messages);
-                    } else {
-                        self.start_next_queued_turn();
-                    }
+                    // Completion starts a runtime continuation. Finished or Error
+                    // owns the handle lifecycle; dropping it here would detach it.
+                    self.status = "processing background completion".into();
                 } else {
                     self.status = "waiting for background jobs".into();
                 }
@@ -3384,7 +3379,7 @@ mod tests {
     }
 
     #[test]
-    fn background_completion_after_finished_returns_to_ready_without_starting_a_turn() {
+    fn background_completion_after_finished_keeps_handle_for_continuation() {
         let mut app = app();
         app.on_runtime(RuntimeEvent::BackgroundStarted {
             job_id: "job-12345678".into(),
@@ -3403,7 +3398,7 @@ mod tests {
             exit_code: 0,
         });
 
-        assert_eq!(app.status, "ready");
+        assert_eq!(app.status, "processing background completion");
         assert!(app.background_jobs.is_empty());
         assert!(app.turn_started.is_none());
         assert!(
@@ -3411,6 +3406,17 @@ mod tests {
                 .iter()
                 .any(|(_, content)| { content.contains("Completed · exit 0 · sleep 1") })
         );
+
+        app.on_runtime(RuntimeEvent::ActivityChanged {
+            activity: "working".into(),
+        });
+        assert_eq!(app.status, "working");
+        assert!(app.turn_started.is_some());
+        app.on_runtime(RuntimeEvent::Finished {
+            content: "background result handled".into(),
+        });
+        assert_eq!(app.status, "ready");
+        assert!(app.turn_started.is_none());
     }
 
     #[test]

@@ -22,7 +22,7 @@ phi resume SESSION_ID "prompt"
 phi rpc
 ```
 
-TUI commands are `/new`, `/model MODEL [REASONING] [SERVICE_TIER]`, `/reasoning LEVEL`, `/service-tier TIER`, and `/reload`. The picker supplies all three model settings together. Background processes are managed by the agent through `process.exec`, `process.poll`, and `process.kill`; completion wakes a waiting session. There is no approval mode, manual compaction, workflow, PTY, or skill command.
+TUI commands are `/new`, `/model MODEL [REASONING] [SERVICE_TIER]`, `/reasoning LEVEL`, `/service-tier TIER`, and `/reload`. The picker supplies all three model settings together. Background processes are managed by the agent through `process.exec`, `process.poll`, and `process.kill`; completion is appended as a developer notification and automatically starts a continuation turn without waiting for user input. Completions received during an active turn are appended at the next generation opportunity. There is no approval mode, manual compaction, workflow, PTY, or skill command.
 
 During a turn, configured capability calls appear immediately beneath a live `Working` block. Concurrent calls stay in start order and update in place with status and duration. Completed action lists are restored from session state; intermediate capability results are not shown.
 

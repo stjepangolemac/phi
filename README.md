@@ -129,7 +129,7 @@ The model-facing `execute({ code })` input is always JavaScript, never shell syn
 - `search.files({ pattern?, glob?, hidden? })`: ripgrep file discovery.
 - `patch.apply({ patch })`: Codex-style `*** Begin Patch` edits.
 - `process.exec({ command, backgroundAfterMs? })`: run through `$SHELL -lc`, returning a job handle if still active after the threshold (3000ms by default).
-- `process.poll({ jobId, cursor? })`: check completion and retrieve output produced after a cursor.
+- `process.poll({ jobId, cursor?, waitMs? })`: wait up to five seconds by default for completion and retrieve output produced after a cursor; use `waitMs: 0` for an immediate check.
 - `process.kill({ jobId })`: terminate a running background command.
 - `web.search({ query })`: a separate OpenAI Responses request with hosted web search.
 - `phi.session()`: current session identifier, starting directory, model, reasoning effort, and service tier.
