@@ -770,7 +770,66 @@ async fn run(
                     content: provider.output,
                 },
             )?;
-            return Ok(());
+            if background_jobs.is_empty() {
+                return Ok(());
+            }
+
+            // Keep this run (and its host notification subscription) alive after
+            // the model turn finishes. The TUI deliberately retains the Handle
+            // while background jobs exist, so late process notifications must be
+            // delivered through the same event channel.
+            loop {
+                tokio::select! {
+                    _ = cancellation.cancelled() => bail!("cancelled"),
+                    messages = steering.recv() => {
+                        let Some(messages) = messages else {
+                            return Ok(());
+                        };
+                        if messages.is_empty() {
+                            continue;
+                        }
+                        send(
+                            events,
+                            RuntimeEvent::QueuedMessagesInjected {
+                                contents: messages.clone(),
+                            },
+                        )?;
+                        for content in messages {
+                            append_user_message(&session, &mut state, events, content)?;
+                        }
+                        send(
+                            events,
+                            RuntimeEvent::ActivityChanged {
+                                activity: "working".into(),
+                            },
+                        )?;
+                        break;
+                    }
+                    notification = host_notifications.recv() => {
+                        let notification = match notification {
+                            Ok(notification) => notification,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
+                        };
+                        record_background_notification(
+                            notification,
+                            session.id(),
+                            &mut background_jobs,
+                            &mut background_messages,
+                            &session,
+                            events,
+                        )?;
+                        if !background_messages.is_empty() {
+                            state.messages.append(&mut background_messages);
+                            session.save_state(&serde_json::to_string(&state)?)?;
+                        }
+                        if background_jobs.is_empty() {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            continue;
         }
         for call in provider.tool_calls {
             if call.name != "execute" {

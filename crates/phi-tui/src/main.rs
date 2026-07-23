@@ -908,8 +908,18 @@ impl App {
                 } else {
                     self.push_transcript("tool", content);
                 }
-                self.turn_started = Some(Instant::now());
-                self.status = "working".into();
+                if self.background_jobs.is_empty() {
+                    self.handle = None;
+                    self.status = "ready".into();
+                    if !self.steering_queue.is_empty() {
+                        let messages = self.steering_queue.drain(..).collect();
+                        self.start_messages(messages);
+                    } else {
+                        self.start_next_queued_turn();
+                    }
+                } else {
+                    self.status = "waiting for background jobs".into();
+                }
             }
             RuntimeEvent::Finished { content } => {
                 self.current_commentary = None;
@@ -3371,6 +3381,36 @@ mod tests {
         assert!(completed.contains("× search.text \"PluginHost\" · 8ms"));
         assert!(completed.contains("pattern rejected"));
         assert!(app.action_groups.is_empty());
+    }
+
+    #[test]
+    fn background_completion_after_finished_returns_to_ready_without_starting_a_turn() {
+        let mut app = app();
+        app.on_runtime(RuntimeEvent::BackgroundStarted {
+            job_id: "job-12345678".into(),
+            command: "sleep 1".into(),
+        });
+        app.on_runtime(RuntimeEvent::Finished {
+            content: "started it".into(),
+        });
+        assert_eq!(app.status, "waiting for background jobs");
+        assert!(app.turn_started.is_none());
+
+        app.on_runtime(RuntimeEvent::BackgroundCompleted {
+            job_id: "job-12345678".into(),
+            command: "sleep 1".into(),
+            success: true,
+            exit_code: 0,
+        });
+
+        assert_eq!(app.status, "ready");
+        assert!(app.background_jobs.is_empty());
+        assert!(app.turn_started.is_none());
+        assert!(
+            app.transcript
+                .iter()
+                .any(|(_, content)| { content.contains("Completed · exit 0 · sleep 1") })
+        );
     }
 
     #[test]
