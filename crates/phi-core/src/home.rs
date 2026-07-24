@@ -34,6 +34,10 @@ impl PhiHome {
         self.root.join("sessions")
     }
 
+    pub fn preferences(&self) -> PathBuf {
+        self.root.join("preferences.json")
+    }
+
     pub fn builtins(&self) -> PathBuf {
         self.root.join("builtins").join(env!("CARGO_PKG_VERSION"))
     }

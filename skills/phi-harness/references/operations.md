@@ -24,6 +24,8 @@ phi rpc
 
 TUI commands are `/new`, `/model MODEL [REASONING] [SERVICE_TIER]`, `/reasoning LEVEL`, `/service-tier TIER`, and `/reload`. The picker supplies all three model settings together. Background processes are managed by the agent through `process.exec`, `process.poll`, and `process.kill`; completion is appended as a developer notification and automatically starts a continuation turn without waiting for user input. Completions received during an active turn are appended at the next generation opportunity. There is no approval mode, manual compaction, workflow, PTY, or skill command.
 
+Model, reasoning, and service-tier commands save their selections in `$PHI_HOME/preferences.json`. New sessions use these selections before the defaults from `config.js`. Invalid or unavailable saved selections fall back to the active model defaults.
+
 During a turn, configured capability calls appear immediately beneath a live `Working` block. Concurrent calls stay in start order and update in place with status and duration. Completed action lists are restored from session state; intermediate capability results are not shown.
 
 Ctrl+C externally cancels an active turn. Cancellation terminates infinite generated JavaScript and aborts pending provider/capability operations. A plugin must pass its supplied `signal` to fetches, commands, and other cancellable work.

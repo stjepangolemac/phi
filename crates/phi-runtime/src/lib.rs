@@ -185,6 +185,14 @@ struct SessionState {
     compactions: u64,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Preferences {
+    model: String,
+    reasoning: String,
+    service_tier: String,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ProviderResult {
@@ -353,20 +361,28 @@ pub fn command_catalog(options: &RunOptions) -> Result<CommandCatalog> {
         .session_id
         .as_deref()
         .and_then(|id| load_session_state(options, id).ok());
+    let preferences = if state.is_none() {
+        load_preferences(&home_for_config(&options.config_path)?)
+    } else {
+        None
+    };
     Ok(CommandCatalog {
         commands: commands(),
         models: builtin_models(),
         selected_model: state
             .as_ref()
             .map(|state| state.model.clone())
+            .or_else(|| preferences.as_ref().map(|value| value.model.clone()))
             .or_else(|| Some("gpt-5.6-luna".into())),
         selected_reasoning: state
             .as_ref()
             .map(|state| state.reasoning.clone())
+            .or_else(|| preferences.as_ref().map(|value| value.reasoning.clone()))
             .or_else(|| Some("low".into())),
         selected_service_tier: state
             .as_ref()
             .map(|state| state.service_tier.clone())
+            .or_else(|| preferences.as_ref().map(|value| value.service_tier.clone()))
             .or_else(|| Some("default".into())),
     })
 }
@@ -491,6 +507,7 @@ pub fn execute_command(
         _ => bail!("unknown command or invalid arguments: /{}", invocation.name),
     };
     session.save_state(&serde_json::to_string(&state)?)?;
+    save_preferences(&home, &state)?;
     let catalog = command_catalog(&RunOptions {
         session_id: Some(session.id().into()),
         ..options.clone()
@@ -545,19 +562,20 @@ pub fn start_messages(options: RunOptions, messages: Vec<String>) -> Handle {
     let observer = options.observability.clone();
     runtime_worker()
         .send(Box::new(move |local| {
-            local.spawn_local(async move {
-                if let Err(error) = run(
+            let run_events = internal_tx.clone();
+            let task = local.spawn_local(async move {
+                run(
                     options,
                     messages,
-                    &internal_tx,
+                    &run_events,
                     steering_rx,
                     &run_cancellation,
                 )
                 .await
-                {
-                    let _ = internal_tx.send(RuntimeEvent::Error {
-                        message: format!("{error:#}"),
-                    });
+            });
+            local.spawn_local(async move {
+                if let Some(message) = runtime_task_error(task.await) {
+                    let _ = internal_tx.send(RuntimeEvent::Error { message });
                 }
             });
             local.spawn_local(async move {
@@ -602,6 +620,17 @@ fn runtime_worker() -> &'static mpsc::UnboundedSender<RuntimeTask> {
             .expect("start Phi runtime");
         tx
     })
+}
+
+fn runtime_task_error(
+    result: std::result::Result<Result<()>, tokio::task::JoinError>,
+) -> Option<String> {
+    match result {
+        Ok(Ok(())) => None,
+        Ok(Err(error)) => Some(format!("{error:#}")),
+        Err(error) if error.is_panic() => Some(format!("runtime task panicked: {error}")),
+        Err(error) => Some(format!("runtime task stopped: {error}")),
+    }
 }
 
 async fn run(
@@ -998,13 +1027,14 @@ fn resolve_session_with_registry(
         let state = serde_json::from_str(&session.load_state()?)?;
         return Ok((session, state));
     }
-    let state = SessionState {
+    let mut state = SessionState {
         messages: Vec::new(),
         model: registry.default_model.clone(),
         reasoning: registry.default_reasoning.clone(),
         service_tier: registry.default_service_tier.clone(),
         compactions: 0,
     };
+    apply_preferences(&home, registry, &mut state);
     let session = phi_core::session::Session::create(
         &home.sessions(),
         &phi_core::session::SessionMetadata {
@@ -1016,6 +1046,57 @@ fn resolve_session_with_registry(
     )?;
     session.save_state(&serde_json::to_string(&state)?)?;
     Ok((session, state))
+}
+
+fn save_preferences(home: &phi_core::home::PhiHome, state: &SessionState) -> Result<()> {
+    let preferences = Preferences {
+        model: state.model.clone(),
+        reasoning: state.reasoning.clone(),
+        service_tier: state.service_tier.clone(),
+    };
+    write_if_changed(
+        &home.preferences(),
+        serde_json::to_string_pretty(&preferences)?.as_bytes(),
+    )
+}
+
+fn apply_preferences(
+    home: &phi_core::home::PhiHome,
+    registry: &Registry,
+    state: &mut SessionState,
+) {
+    let Some(preferences) = load_preferences(home) else {
+        return;
+    };
+    if registry.models.is_empty() {
+        state.model = preferences.model;
+        state.reasoning = preferences.reasoning;
+        state.service_tier = preferences.service_tier;
+        return;
+    }
+    let Some(model) = registry
+        .models
+        .iter()
+        .find(|model| model.id == preferences.model)
+    else {
+        return;
+    };
+    state.model = preferences.model;
+    state.reasoning = if model.reasoning.contains(&preferences.reasoning) {
+        preferences.reasoning
+    } else {
+        model.default_reasoning.clone()
+    };
+    state.service_tier = if model.service_tiers.contains(&preferences.service_tier) {
+        preferences.service_tier
+    } else {
+        model.default_service_tier.clone()
+    };
+}
+
+fn load_preferences(home: &phi_core::home::PhiHome) -> Option<Preferences> {
+    let contents = fs::read_to_string(home.preferences()).ok()?;
+    serde_json::from_str(&contents).ok()
 }
 
 fn load_session_state(options: &RunOptions, id: &str) -> Result<SessionState> {
@@ -1625,5 +1706,95 @@ mod tests {
             received.try_recv().unwrap(),
             RuntimeEvent::BackgroundCompleted { .. }
         ));
+    }
+
+    #[test]
+    fn preferences_persist_valid_model_settings_and_reject_stale_values() {
+        let root = tempfile::tempdir().unwrap();
+        let home = phi_core::home::PhiHome {
+            root: root.path().to_owned(),
+        };
+        let registry = Registry {
+            protocol_version: phi_js::PROTOCOL_VERSION,
+            default_model: "default".into(),
+            default_reasoning: "low".into(),
+            default_service_tier: "default".into(),
+            capabilities: Vec::new(),
+            models: vec![phi_js::ModelSpec {
+                id: "selected".into(),
+                label: "selected".into(),
+                description: "test".into(),
+                provider: "test".into(),
+                context_window: 1,
+                default_reasoning: "medium".into(),
+                reasoning: vec!["medium".into(), "high".into()],
+                default_service_tier: "default".into(),
+                service_tiers: vec!["default".into(), "fast".into()],
+            }],
+        };
+        let selected = SessionState {
+            messages: Vec::new(),
+            model: "selected".into(),
+            reasoning: "high".into(),
+            service_tier: "fast".into(),
+            compactions: 0,
+        };
+        save_preferences(&home, &selected).unwrap();
+
+        let mut restored = SessionState {
+            messages: Vec::new(),
+            model: "default".into(),
+            reasoning: "low".into(),
+            service_tier: "default".into(),
+            compactions: 0,
+        };
+        apply_preferences(&home, &registry, &mut restored);
+        assert_eq!(restored.model, "selected");
+        assert_eq!(restored.reasoning, "high");
+        assert_eq!(restored.service_tier, "fast");
+
+        std::fs::write(
+            home.preferences(),
+            r#"{"model":"selected","reasoning":"gone","serviceTier":"gone"}"#,
+        )
+        .unwrap();
+        apply_preferences(&home, &registry, &mut restored);
+        assert_eq!(restored.model, "selected");
+        assert_eq!(restored.reasoning, "medium");
+        assert_eq!(restored.service_tier, "default");
+
+        std::fs::write(
+            home.preferences(),
+            r#"{"model":"gone","reasoning":"high","serviceTier":"fast"}"#,
+        )
+        .unwrap();
+        restored.model = "default".into();
+        restored.reasoning = "low".into();
+        restored.service_tier = "default".into();
+        apply_preferences(&home, &registry, &mut restored);
+        assert_eq!(restored.model, "default");
+        assert_eq!(restored.reasoning, "low");
+        assert_eq!(restored.service_tier, "default");
+    }
+
+    #[test]
+    fn runtime_panics_become_visible_errors() {
+        let local = tokio::task::LocalSet::new();
+        local.block_on(
+            &tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+            async {
+                let task = tokio::task::spawn_local(async {
+                    panic!("test panic");
+                    #[allow(unreachable_code)]
+                    Ok(())
+                });
+                let message = runtime_task_error(task.await).unwrap();
+                assert!(message.starts_with("runtime task panicked:"));
+                assert!(message.contains("test panic"));
+            },
+        );
     }
 }

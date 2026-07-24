@@ -43,6 +43,7 @@ The default starting directory is the process current directory. It is used for 
 ```text
 ~/.phi/
   config.js
+  preferences.json
   deno.lock
   builtins/<phi-version>/
     host.js
@@ -72,6 +73,8 @@ export default {
 ```
 
 Configuration may use normal local, JSR, npm, or HTTPS Deno imports. Deno owns dependency fetching and caching; `$PHI_HOME/deno.lock` is its lockfile. There is no Phi plugin installer, plugin lock, update command, source-precedence system, or workspace override.
+
+`preferences.json` stores the last model, reasoning effort, and service tier selected with `/model`, `/reasoning`, or `/service-tier`. These selections override the `config.js` defaults for new sessions. Phi ignores invalid or unavailable saved selections and uses the active model defaults.
 
 New turns and resumed sessions use the current configuration. `/reload` validates and adopts it before the next turn; conversations do not retain source snapshots.
 
