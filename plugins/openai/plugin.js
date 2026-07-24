@@ -121,7 +121,29 @@ function inputItems(messages) {
   });
 }
 
-async function readSse(response, onEvent) {
+class PrematureResponseError extends Error {
+  constructor() {
+    super("OpenAI Responses stream ended before response.completed");
+    this.name = "PrematureResponseError";
+  }
+}
+
+function responseFailure(event) {
+  if (event.type === "error") {
+    return event.message || event.code || "unknown streaming error";
+  }
+  if (event.type === "response.failed") {
+    return event.response?.error?.message ||
+      event.response?.error?.code ||
+      "response failed";
+  }
+  if (event.type === "response.incomplete") {
+    return event.response?.incomplete_details?.reason || "response incomplete";
+  }
+  return null;
+}
+
+export async function readSse(response, onEvent) {
   if (!response.ok) {
     const detail = await response.text();
     if (response.status === 401 || response.status === 403) {
@@ -132,6 +154,20 @@ async function readSse(response, onEvent) {
   if (!response.body) throw new Error("OpenAI Responses stream has no body");
   const decoder = new TextDecoder();
   let buffered = "";
+  let completed = false;
+  const dispatch = (frame) => {
+    const data = frame
+      .split("\n")
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).trimStart())
+      .join("\n");
+    if (!data || data === "[DONE]") return;
+    const event = JSON.parse(data);
+    const failure = responseFailure(event);
+    if (failure) throw new Error(`OpenAI Responses ${event.type}: ${failure}`);
+    if (event.type === "response.completed") completed = true;
+    onEvent(event);
+  };
   for await (const chunk of response.body) {
     buffered += decoder.decode(chunk, { stream: true }).replaceAll("\r\n", "\n");
     while (true) {
@@ -139,14 +175,12 @@ async function readSse(response, onEvent) {
       if (boundary < 0) break;
       const frame = buffered.slice(0, boundary);
       buffered = buffered.slice(boundary + 2);
-      const data = frame
-        .split("\n")
-        .filter((line) => line.startsWith("data:"))
-        .map((line) => line.slice(5).trimStart())
-        .join("\n");
-      if (data && data !== "[DONE]") onEvent(JSON.parse(data));
+      dispatch(frame);
     }
   }
+  buffered += decoder.decode().replaceAll("\r\n", "\n");
+  if (buffered.trim()) dispatch(buffered);
+  if (!completed) throw new PrematureResponseError();
 }
 
 function executeTool() {
@@ -171,7 +205,7 @@ function executeTool() {
   };
 }
 
-async function responsesRequest(body, { signal, emit }) {
+async function responsesRequestOnce(body, { signal, emit }) {
   const auth = await loadAuth(signal);
   const response = await fetch(RESPONSES_URL, {
     method: "POST",
@@ -189,28 +223,52 @@ async function responsesRequest(body, { signal, emit }) {
   const output = [];
   const toolCalls = [];
   let usage = null;
-  await readSse(response, (event) => {
-    if (event.type === "response.output_text.delta") {
-      emit?.("model_delta", event.delta);
-    } else if (event.type === "response.reasoning_summary_text.delta") {
-      emit?.("reasoning_delta", event.delta);
-    }
-    if (event.type === "response.output_item.done" && event.item) {
-      completed.push(event.item);
-      if (event.item.type === "message") {
-        const text = (event.item.content ?? []).map((part) => part.text ?? "").join("");
-        if (text) output.push(text);
-      } else if (event.item.type === "function_call") {
-        toolCalls.push({
-          callId: event.item.call_id,
-          name: event.item.name,
-          arguments: event.item.arguments,
-        });
+  let emitted = false;
+  try {
+    await readSse(response, (event) => {
+      if (event.type === "response.output_text.delta") {
+        emitted = true;
+        emit?.("model_delta", event.delta);
+      } else if (event.type === "response.reasoning_summary_text.delta") {
+        emitted = true;
+        emit?.("reasoning_delta", event.delta);
       }
-    }
-    if (event.type === "response.completed") usage = event.response?.usage ?? null;
-  });
+      if (event.type === "response.output_item.done" && event.item) {
+        completed.push(event.item);
+        if (event.item.type === "message") {
+          const text = (event.item.content ?? []).map((part) => part.text ?? "").join("");
+          if (text) output.push(text);
+        } else if (event.item.type === "function_call") {
+          toolCalls.push({
+            callId: event.item.call_id,
+            name: event.item.name,
+            arguments: event.item.arguments,
+          });
+        }
+      }
+      if (event.type === "response.completed") usage = event.response?.usage ?? null;
+    });
+  } catch (error) {
+    if (error instanceof PrematureResponseError) error.retryable = !emitted;
+    throw error;
+  }
   return { completed, output: output.join(""), toolCalls, usage };
+}
+
+export async function retryPrematureResponse(run, signal) {
+  try {
+    return await run();
+  } catch (error) {
+    if (!error?.retryable || signal.aborted) throw error;
+    return await run();
+  }
+}
+
+async function responsesRequest(body, context) {
+  return await retryPrematureResponse(
+    () => responsesRequestOnce(body, context),
+    context.signal,
+  );
 }
 
 function model(id, description, defaultReasoning) {
