@@ -6,7 +6,7 @@ Phi is a JavaScript code-mode agent harness. The model sees one tool:
 execute({ code: "return await files.read({ path: 'README.md' });" })
 ```
 
-Each call runs as an async JavaScript function body in a fresh embedded V8 isolate powered by `deno_core`. The isolate has modern JavaScript and promises, but no imports, filesystem, network, subprocess, environment, or other ambient runtime APIs. It receives only the frozen namespaced APIs registered by the active plugins. Intermediate data stays in the isolate and only a JSON-compatible result returns to the model.
+Each call runs as an async JavaScript function body in a fresh embedded V8 isolate powered by `deno_core`. The isolate has modern JavaScript and promises, but no imports, filesystem, network, subprocess, environment, or other ambient runtime APIs. It receives only the frozen namespaced APIs registered by the active plugins. Intermediate data stays in the isolate and only a JSON-compatible result returns to the model. Serialized results are limited to 64 KiB; oversized results become small structured errors before Phi persists them.
 
 Rust owns the CLI, TUI, isolate lifecycle, cancellation, sessions, and durable events. One long-lived trusted `deno -A` process loads all JavaScript plugins and performs provider, filesystem, search, patch, process, and other capability work over versioned JSONL RPC.
 

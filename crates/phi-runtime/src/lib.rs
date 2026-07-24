@@ -19,6 +19,8 @@ mod observability;
 pub use observability::Observability;
 pub use phi_protocol::{CommandInvocation, CommandSpec, ModelSpec, PickerOptionSpec};
 
+const MAX_EXECUTE_OUTPUT_BYTES: usize = 64 * 1024;
+
 #[derive(Clone)]
 pub struct RunOptions {
     pub workspace: PathBuf,
@@ -873,10 +875,12 @@ async fn run(
                 cancellation,
                 Some(capability_events_tx),
             ));
+            let mut execution_capabilities = Vec::new();
             let execution_result = loop {
                 tokio::select! {
                     result = &mut execution => break result,
                     Some(event) = capability_events_rx.recv() => {
+                        record_execution_capability(&event, &mut execution_capabilities);
                         record_execution_event(
                             event,
                             &call.call_id,
@@ -900,6 +904,7 @@ async fn run(
                 }
             };
             while let Ok(event) = capability_events_rx.try_recv() {
+                record_execution_capability(&event, &mut execution_capabilities);
                 record_execution_event(event, &call.call_id, &session, &mut state, events)?;
             }
             let result = match execution_result {
@@ -907,7 +912,7 @@ async fn run(
                 Err(_) if cancellation.is_cancelled() => bail!("cancelled"),
                 Err(error) => json!({ "error": format!("{error:#}") }),
             };
-            let text = serde_json::to_string(&result)?;
+            let (result, text) = limit_execute_output(result, &execution_capabilities)?;
             send(
                 events,
                 RuntimeEvent::ToolOutput {
@@ -1180,6 +1185,36 @@ fn record_execution_event(
     Ok(())
 }
 
+fn record_execution_capability(event: &ExecutionEvent, names: &mut Vec<String>) {
+    if let ExecutionEvent::CapabilityStarted { name, .. } = event
+        && !names.contains(name)
+    {
+        names.push(name.clone());
+    }
+}
+
+fn limit_execute_output(result: Value, capabilities: &[String]) -> Result<(Value, String)> {
+    let text = serde_json::to_string(&result)?;
+    if text.len() <= MAX_EXECUTE_OUTPUT_BYTES {
+        return Ok((result, text));
+    }
+    let actual_bytes = text.len();
+    let result = json!({
+        "error": {
+            "code": "execute_output_too_large",
+            "message": format!(
+                "execute result is {actual_bytes} bytes; the limit is {MAX_EXECUTE_OUTPUT_BYTES} bytes"
+            ),
+            "limitBytes": MAX_EXECUTE_OUTPUT_BYTES,
+            "actualBytes": actual_bytes,
+            "capabilities": capabilities,
+            "guidance": "Filter, summarize, paginate, or read a narrower range, then retry."
+        }
+    });
+    let text = serde_json::to_string(&result)?;
+    Ok((result, text))
+}
+
 fn capability_label(name: &str, arguments: &Value) -> String {
     if let Some(arguments) = arguments.as_object() {
         for key in ["path", "pattern", "query", "command"] {
@@ -1450,6 +1485,28 @@ mod tests {
         assert!(!source.contains("emit?.(\"tool_completed\""));
         assert!(host_runtime_event("tool_started", json!({})).is_none());
         assert!(host_runtime_event("tool_completed", json!({})).is_none());
+    }
+
+    #[test]
+    fn execute_output_limit_returns_a_small_structured_error() {
+        let capabilities = vec!["search.files".into(), "phi.session".into()];
+        let (result, text) =
+            limit_execute_output(json!("x".repeat(MAX_EXECUTE_OUTPUT_BYTES)), &capabilities)
+                .unwrap();
+        assert_eq!(result["error"]["code"], "execute_output_too_large");
+        assert_eq!(result["error"]["limitBytes"], MAX_EXECUTE_OUTPUT_BYTES);
+        assert!(result["error"]["actualBytes"].as_u64().unwrap() > MAX_EXECUTE_OUTPUT_BYTES as u64);
+        assert_eq!(result["error"]["capabilities"], json!(capabilities));
+        assert!(text.len() < MAX_EXECUTE_OUTPUT_BYTES);
+        assert!(!text.contains(&"x".repeat(1_000)));
+    }
+
+    #[test]
+    fn execute_output_limit_preserves_results_within_the_limit() {
+        let expected = json!({ "value": "small" });
+        let (result, text) = limit_execute_output(expected.clone(), &[]).unwrap();
+        assert_eq!(result, expected);
+        assert_eq!(text, serde_json::to_string(&expected).unwrap());
     }
 
     #[test]
