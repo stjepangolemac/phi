@@ -1,4 +1,7 @@
-import { readSse, retryPrematureResponse } from "../plugins/openai/plugin.js";
+import {
+  readSse,
+  retryResponsesRequest,
+} from "../plugins/openai/plugin.js";
 
 function stream(...events) {
   const body = events
@@ -82,17 +85,173 @@ Deno.test("readSse reports streaming errors", async () => {
   );
 });
 
-Deno.test("retryPrematureResponse retries one safe interruption", async () => {
+function retryable(kind, replaySafe = true) {
+  const error = new Error(`${kind} failed`);
+  error.retryKind = kind;
+  error.replaySafe = replaySafe;
+  return error;
+}
+
+Deno.test("request retry matches Codex backoff and budget", async () => {
   let attempts = 0;
-  const result = await retryPrematureResponse(() => {
+  const delays = [];
+  const events = [];
+  const result = await retryResponsesRequest(() => {
     attempts += 1;
-    if (attempts === 1) {
-      const error = new Error("interrupted");
-      error.retryable = true;
-      throw error;
-    }
+    if (attempts < 5) throw retryable("request");
     return "done";
-  }, new AbortController().signal);
-  if (result !== "done") throw new Error(`unexpected result: ${result}`);
-  if (attempts !== 2) throw new Error(`expected 2 attempts, got ${attempts}`);
+  }, {
+    signal: new AbortController().signal,
+    emit: (name, value) => events.push([name, value]),
+    sleep: (delay) => delays.push(delay),
+    random: () => 0.5,
+  });
+  if (result !== "done" || attempts !== 5) {
+    throw new Error(`unexpected result=${result} attempts=${attempts}`);
+  }
+  if (JSON.stringify(delays) !== JSON.stringify([200, 400, 800, 1600])) {
+    throw new Error(`unexpected delays: ${JSON.stringify(delays)}`);
+  }
+  if (
+    events.filter(([name, value]) =>
+      name === "retry_status" && value.state === "waiting"
+    ).length !== 4
+  ) {
+    throw new Error(`unexpected retry events: ${JSON.stringify(events)}`);
+  }
+});
+
+Deno.test("request retry returns the final error after exhaustion", async () => {
+  let attempts = 0;
+  await expectError(
+    retryResponsesRequest(() => {
+      attempts += 1;
+      throw retryable("request");
+    }, {
+      signal: new AbortController().signal,
+      sleep: () => {},
+      random: () => 0.5,
+    }),
+    "request failed",
+  );
+  if (attempts !== 5) throw new Error(`expected 5 attempts, got ${attempts}`);
+});
+
+Deno.test("stream retry requires safe replay", async () => {
+  let attempts = 0;
+  await expectError(
+    retryResponsesRequest(() => {
+      attempts += 1;
+      throw retryable("stream", false);
+    }, {
+      signal: new AbortController().signal,
+      sleep: () => {},
+    }),
+    "stream failed",
+  );
+  if (attempts !== 1) {
+    throw new Error(`unsafe stream retried ${attempts} times`);
+  }
+});
+
+Deno.test("retry backoff observes cancellation", async () => {
+  const controller = new AbortController();
+  let attempts = 0;
+  await expectError(
+    retryResponsesRequest(() => {
+      attempts += 1;
+      throw retryable("request");
+    }, {
+      signal: controller.signal,
+      sleep: () => {
+        controller.abort(new Error("cancelled during backoff"));
+        throw controller.signal.reason;
+      },
+    }),
+    "cancelled during backoff",
+  );
+  if (attempts !== 1) throw new Error(`expected 1 attempt, got ${attempts}`);
+});
+
+Deno.test("readSse classifies 503 but not client failures for retry", async () => {
+  for (
+    const [status, expectedKind] of [
+      [503, "request"],
+      [400, null],
+      [401, null],
+      [403, null],
+    ]
+  ) {
+    try {
+      await readSse(new Response("failure", { status }), () => {});
+      throw new Error(`expected HTTP ${status} to fail`);
+    } catch (error) {
+      if (
+        expectedKind === null
+          ? error.retryKind != null
+          : error.retryKind !== expectedKind
+      ) {
+        throw new Error(
+          `HTTP ${status} retry kind ${error.retryKind}, expected ${expectedKind}`,
+        );
+      }
+    }
+  }
+});
+
+Deno.test("retryable stream error honors server delay", async () => {
+  let failure;
+  try {
+    await readSse(
+      stream({
+        type: "response.failed",
+        response: {
+          error: {
+            code: "rate_limit_exceeded",
+            message: "Rate limited. Please try again in 1.25s.",
+          },
+        },
+      }),
+      () => {},
+    );
+  } catch (error) {
+    failure = error;
+  }
+  failure.replaySafe = true;
+  const delays = [];
+  let attempts = 0;
+  await retryResponsesRequest(() => {
+    attempts += 1;
+    if (attempts === 1) throw failure;
+    return "done";
+  }, {
+    signal: new AbortController().signal,
+    sleep: (delay) => delays.push(delay),
+  });
+  if (JSON.stringify(delays) !== "[1250]") {
+    throw new Error(`unexpected server delay: ${JSON.stringify(delays)}`);
+  }
+});
+
+Deno.test("invalid request stream failures are not retried", async () => {
+  let failure;
+  try {
+    await readSse(
+      stream({
+        type: "response.failed",
+        response: {
+          error: {
+            type: "invalid_request_error",
+            message: "Invalid request.",
+          },
+        },
+      }),
+      () => {},
+    );
+  } catch (error) {
+    failure = error;
+  }
+  if (!failure || failure.retryKind != null) {
+    throw new Error(`unexpected failure: ${failure}`);
+  }
 });

@@ -1056,6 +1056,17 @@ fn host_runtime_event(name: &str, value: Value) -> Option<RuntimeEvent> {
         "commentary_delta" => Some(RuntimeEvent::CommentaryDelta {
             content: value.as_str().unwrap_or_default().into(),
         }),
+        "retry_status" if value["state"] == "working" => Some(RuntimeEvent::ActivityChanged {
+            activity: "working".into(),
+        }),
+        "retry_status" => Some(RuntimeEvent::ActivityChanged {
+            activity: format!(
+                "reconnecting {}/{} in {}ms",
+                value["attempt"].as_u64().unwrap_or_default(),
+                value["maximum"].as_u64().unwrap_or_default(),
+                value["delayMs"].as_u64().unwrap_or_default(),
+            ),
+        }),
         "reasoning_delta" => Some(RuntimeEvent::ReasoningSummaryDelta {
             content: value.as_str().unwrap_or_default().into(),
         }),
@@ -1485,6 +1496,26 @@ mod tests {
         assert!(!source.contains("emit?.(\"tool_completed\""));
         assert!(host_runtime_event("tool_started", json!({})).is_none());
         assert!(host_runtime_event("tool_completed", json!({})).is_none());
+    }
+
+    #[test]
+    fn retry_status_maps_to_provider_neutral_activity() {
+        let event = host_runtime_event(
+            "retry_status",
+            json!({
+                "state": "waiting",
+                "attempt": 2,
+                "maximum": 4,
+                "delayMs": 400,
+            }),
+        )
+        .expect("retry activity");
+        match event {
+            RuntimeEvent::ActivityChanged { activity } => {
+                assert_eq!(activity, "reconnecting 2/4 in 400ms");
+            }
+            _ => panic!("unexpected retry event"),
+        }
     }
 
     #[test]

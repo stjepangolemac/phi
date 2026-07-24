@@ -146,6 +146,8 @@ The bundled OpenAI plugin registers:
 
 It uses the existing ChatGPT subscription credentials in `~/.codex/auth.json` only. Sign in with Codex when Phi reports a missing, incomplete, expired, or rejected login. There is no API-key fallback and Rust never reads or stores the credentials.
 
+The OpenAI plugin retries transient HTTP 5xx and connection failures four times with exponential jittered backoff. It separately retries replay-safe stream failures five times and shows reconnect progress in the activity status. Model generation and `web.search` share this policy. Authentication, invalid-request, quota, context, and policy failures are not retried.
+
 Provider requests use the Responses streaming endpoint, preserve provider items needed across turns, expose only the `execute` function tool, and opt into OpenAI server-managed compaction with `context_management: [{ type: "compaction" }]`. Phi has no local compactor or threshold.
 
 No plugin or hosted provider operation can surface as another model-facing tool. Capabilities such as `web.search` run only when JavaScript inside `execute` calls them, and appear live as actions nested under that execution.

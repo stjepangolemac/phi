@@ -1,6 +1,24 @@
 const RESPONSES_URL = "https://chatgpt.com/backend-api/codex/responses";
 const REFRESH_URL = "https://auth.openai.com/oauth/token";
 const CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
+const REQUEST_MAX_RETRIES = 4;
+const STREAM_MAX_RETRIES = 5;
+const RETRY_BASE_DELAY_MS = 200;
+const NON_RETRYABLE_STREAM_CODES = new Set([
+  "account_deactivated",
+  "authentication_error",
+  "billing_hard_limit_reached",
+  "bio_policy",
+  "context_length_exceeded",
+  "cyber_policy",
+  "insufficient_quota",
+  "invalid_prompt",
+  "invalid_request",
+  "invalid_request_error",
+  "permission_error",
+  "server_overloaded",
+  "usage_not_included",
+]);
 
 function authPath() {
   const home = Deno.env.get("HOME");
@@ -125,20 +143,63 @@ class PrematureResponseError extends Error {
   constructor() {
     super("OpenAI Responses stream ended before response.completed");
     this.name = "PrematureResponseError";
+    this.retryKind = "stream";
   }
+}
+
+class ResponsesRequestError extends Error {
+  constructor(status, detail) {
+    super(`OpenAI Responses request failed (${status}): ${detail}`);
+    this.name = "ResponsesRequestError";
+    this.status = status;
+    this.retryKind = status >= 500 && status <= 599 ? "request" : null;
+  }
+}
+
+class ResponsesStreamError extends Error {
+  constructor(event, message, retryable, retryAfterMs) {
+    super(`OpenAI Responses ${event}: ${message}`);
+    this.name = "ResponsesStreamError";
+    this.retryKind = retryable ? "stream" : null;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+function retryDelayFromMessage(message) {
+  const match = message?.match(
+    /try again in\s+(\d+(?:\.\d+)?)\s*(ms|s|seconds?)/i,
+  );
+  if (!match) return undefined;
+  const value = Number(match[1]);
+  return match[2].toLowerCase() === "ms" ? value : value * 1000;
 }
 
 function responseFailure(event) {
   if (event.type === "error") {
-    return event.message || event.code || "unknown streaming error";
+    const code = event.code || event.type;
+    return {
+      message: event.message || code || "unknown streaming error",
+      retryable: !NON_RETRYABLE_STREAM_CODES.has(code),
+    };
   }
   if (event.type === "response.failed") {
-    return event.response?.error?.message ||
-      event.response?.error?.code ||
-      "response failed";
+    const error = event.response?.error ?? {};
+    const message = error.message || error.code || "response failed";
+    const code = error.code || error.type;
+    return {
+      message,
+      retryable: !NON_RETRYABLE_STREAM_CODES.has(code),
+      retryAfterMs: code === "rate_limit_exceeded"
+        ? retryDelayFromMessage(message)
+        : undefined,
+    };
   }
   if (event.type === "response.incomplete") {
-    return event.response?.incomplete_details?.reason || "response incomplete";
+    return {
+      message: event.response?.incomplete_details?.reason ||
+        "response incomplete",
+      retryable: false,
+    };
   }
   return null;
 }
@@ -149,7 +210,7 @@ export async function readSse(response, onEvent) {
     if (response.status === 401 || response.status === 403) {
       throw new Error("OpenAI ChatGPT login was rejected. Sign in with Codex again.");
     }
-    throw new Error(`OpenAI Responses request failed (${response.status}): ${detail}`);
+    throw new ResponsesRequestError(response.status, detail);
   }
   if (!response.body) throw new Error("OpenAI Responses stream has no body");
   const decoder = new TextDecoder();
@@ -164,7 +225,14 @@ export async function readSse(response, onEvent) {
     if (!data || data === "[DONE]") return;
     const event = JSON.parse(data);
     const failure = responseFailure(event);
-    if (failure) throw new Error(`OpenAI Responses ${event.type}: ${failure}`);
+    if (failure) {
+      throw new ResponsesStreamError(
+        event.type,
+        failure.message,
+        failure.retryable,
+        failure.retryAfterMs,
+      );
+    }
     if (event.type === "response.completed") completed = true;
     onEvent(event);
   };
@@ -207,18 +275,27 @@ function executeTool() {
 
 async function responsesRequestOnce(body, { signal, emit }) {
   const auth = await loadAuth(signal);
-  const response = await fetch(RESPONSES_URL, {
-    method: "POST",
-    signal,
-    headers: {
-      authorization: `Bearer ${auth.accessToken}`,
-      "chatgpt-account-id": auth.accountId,
-      "content-type": "application/json",
-      originator: "codex_cli_rs",
-      "user-agent": "phi/0.1.0",
-    },
-    body: JSON.stringify(body),
-  });
+  let response;
+  try {
+    response = await fetch(RESPONSES_URL, {
+      method: "POST",
+      signal,
+      headers: {
+        authorization: `Bearer ${auth.accessToken}`,
+        "chatgpt-account-id": auth.accountId,
+        "content-type": "application/json",
+        originator: "codex_cli_rs",
+        "user-agent": "phi/0.1.0",
+      },
+      body: JSON.stringify(body),
+    });
+  } catch (error) {
+    if (signal.aborted) throw error;
+    const failure = new Error(`OpenAI Responses connection failed: ${error}`);
+    failure.name = "ResponsesConnectionError";
+    failure.retryKind = "request";
+    throw failure;
+  }
   const completed = [];
   const output = [];
   const toolCalls = [];
@@ -249,25 +326,86 @@ async function responsesRequestOnce(body, { signal, emit }) {
       if (event.type === "response.completed") usage = event.response?.usage ?? null;
     });
   } catch (error) {
-    if (error instanceof PrematureResponseError) error.retryable = !emitted;
+    if (error.retryKind === "stream") error.replaySafe = !emitted;
     throw error;
   }
   return { completed, output: output.join(""), toolCalls, usage };
 }
 
-export async function retryPrematureResponse(run, signal) {
-  try {
-    return await run();
-  } catch (error) {
-    if (!error?.retryable || signal.aborted) throw error;
-    return await run();
+function retryBackoffMs(attempt, random) {
+  const jitter = 0.9 + random() * 0.2;
+  return Math.floor(RETRY_BASE_DELAY_MS * 2 ** (attempt - 1) * jitter);
+}
+
+function abortError(signal) {
+  return signal.reason instanceof Error
+    ? signal.reason
+    : new DOMException("The operation was aborted", "AbortError");
+}
+
+async function waitForRetry(delayMs, signal) {
+  if (signal.aborted) throw abortError(signal);
+  await new Promise((resolve, reject) => {
+    const onTimer = () => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    };
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortError(signal));
+    };
+    const timer = setTimeout(onTimer, delayMs);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+export async function retryResponsesRequest(
+  run,
+  {
+    signal,
+    emit,
+    sleep = waitForRetry,
+    random = Math.random,
+    requestMaxRetries = REQUEST_MAX_RETRIES,
+    streamMaxRetries = STREAM_MAX_RETRIES,
+  },
+) {
+  let requestRetries = 0;
+  let streamRetries = 0;
+  while (true) {
+    try {
+      return await run();
+    } catch (error) {
+      if (signal.aborted) throw error;
+      const kind = error.retryKind;
+      const replaySafe = kind === "request" ||
+        (kind === "stream" && error.replaySafe);
+      const retries = kind === "request" ? requestRetries : streamRetries;
+      const maximum = kind === "request" ? requestMaxRetries : streamMaxRetries;
+      if (!replaySafe || retries >= maximum) throw error;
+
+      const attempt = retries + 1;
+      if (kind === "request") requestRetries = attempt;
+      else streamRetries = attempt;
+      const delayMs = error.retryAfterMs ??
+        retryBackoffMs(attempt, random);
+      emit?.("retry_status", {
+        state: "waiting",
+        kind,
+        attempt,
+        maximum,
+        delayMs,
+      });
+      await sleep(delayMs, signal);
+      emit?.("retry_status", { state: "working" });
+    }
   }
 }
 
 async function responsesRequest(body, context) {
-  return await retryPrematureResponse(
+  return await retryResponsesRequest(
     () => responsesRequestOnce(body, context),
-    context.signal,
+    context,
   );
 }
 

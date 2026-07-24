@@ -732,6 +732,9 @@ impl App {
                     }
                     self.status = activity;
                 }
+                activity if activity.starts_with("reconnecting ") => {
+                    self.status = activity.into();
+                }
                 _ => {}
             },
             RuntimeEvent::ModelDelta { content } => {
@@ -4204,6 +4207,19 @@ mod tests {
         assert_eq!(app.transcript[0], ("phi".into(), "answer".into()));
         assert_eq!(app.transcript[1].0, "compaction_end");
         assert_eq!(app.transcript[2].0, "turn_end");
+    }
+
+    #[test]
+    fn retry_activity_is_visible_until_work_resumes() {
+        let mut app = app();
+        app.on_runtime(RuntimeEvent::ActivityChanged {
+            activity: "reconnecting 1/4 in 200ms".into(),
+        });
+        assert_eq!(app.status, "reconnecting 1/4 in 200ms");
+        app.on_runtime(RuntimeEvent::ActivityChanged {
+            activity: "working".into(),
+        });
+        assert_eq!(app.status, "working");
     }
 
     #[test]

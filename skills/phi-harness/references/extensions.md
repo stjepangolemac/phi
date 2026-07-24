@@ -45,11 +45,11 @@ Provider output is normalized:
 - `messages`: durable normalized assistant messages and opaque provider items needed on later requests.
 - `usage`: provider token counters when available.
 
-Provider stream event names are `model_delta`, `commentary_delta`, and `reasoning_delta`. Plugins cannot emit top-level tool lifecycle events; the only model-facing tool is `execute`.
+Provider stream event names are `model_delta`, `commentary_delta`, `reasoning_delta`, and `retry_status`. `retry_status` carries bounded retry progress for the activity indicator. Plugins cannot emit top-level tool lifecycle events; the only model-facing tool is `execute`.
 
 Phi itself emits `capability_started` and `capability_completed` around every isolate capability call. These drive the live TUI action list and do not require plugin instrumentation.
 
-The bundled OpenAI provider owns Responses request/stream conversion, ChatGPT credential refresh, opaque reasoning/provider-item preservation, and `context_management: [{type:"compaction"}]`. `web.search` is a capability making its own hosted-search Responses request.
+The bundled OpenAI provider owns Responses request/stream conversion, ChatGPT credential refresh, opaque reasoning/provider-item preservation, retry policy, and `context_management: [{type:"compaction"}]`. It retries HTTP 5xx and connection failures four times with exponential jittered backoff. It separately retries replay-safe stream failures five times. `web.search` uses the same request path and retry policy.
 
 ## Host RPC
 
