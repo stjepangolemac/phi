@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 mod observability;
 
@@ -198,6 +199,8 @@ struct Preferences {
 struct ProviderResult {
     #[serde(default)]
     output: String,
+    #[serde(default)]
+    turn_complete: bool,
     #[serde(default)]
     tool_calls: Vec<ProviderToolCall>,
     #[serde(default)]
@@ -646,12 +649,13 @@ async fn run(
     let mut host_notifications = host.subscribe_notifications();
     let mut background_jobs = HashSet::new();
     let mut background_messages = Vec::new();
-    if registry
+    if let Some(name) = registry
         .capabilities
         .iter()
-        .any(|capability| capability.name == "phi.session")
+        .map(|capability| capability.name.as_str())
+        .find(|name| matches!(*name, "phi.session" | "agent.run"))
     {
-        bail!("plugin capability collides with core capability: phi.session");
+        bail!("plugin capability collides with core capability: {name}");
     }
     registry.capabilities.push(phi_js::CapabilitySpec {
         name: "phi.session".into(),
@@ -659,6 +663,15 @@ async fn run(
         description: "Inspect the active durable session and model selection.".into(),
         returns: "{ id, cwd, model, reasoning, serviceTier }.".into(),
         errors: "Does not fail during an active execute call.".into(),
+    });
+    registry.capabilities.push(phi_js::CapabilitySpec {
+        name: "agent.run".into(),
+        signature: "agent(prompt, { label?, output? })".into(),
+        description:
+            "Run an isolated subagent with the current model; subagents cannot spawn subagents."
+                .into(),
+        returns: "A string, or parsed JSON when output is supplied.".into(),
+        errors: "Fails on provider, cancellation, schema, or output errors.".into(),
     });
     let (session, mut state) = resolve_session_with_registry(&options, &registry)?;
     if let Some(observer) = &options.observability {
@@ -753,6 +766,7 @@ async fn run(
         session.append(&json!({
             "type": "provider_completed",
             "output": provider.output,
+            "turn_complete": provider.turn_complete,
             "tool_calls": provider.tool_calls,
             "messages": provider.messages,
             "usage": provider.usage,
@@ -776,6 +790,9 @@ async fn run(
         }
         session.save_state(&serde_json::to_string(&state)?)?;
         if provider.tool_calls.is_empty() {
+            if !provider.turn_complete {
+                continue;
+            }
             let queued = drain_steering(&mut steering);
             if !queued.is_empty() {
                 send(
@@ -887,7 +904,48 @@ async fn run(
             session.append(&started)?;
             send(events, started)?;
             let (capability_events_tx, mut capability_events_rx) = mpsc::unbounded_channel();
-            let mut execution = Box::pin(phi_js::execute_with_events(
+            let child_host = Arc::clone(&host);
+            let child_registry = registry.clone();
+            let child_workspace = options.workspace.clone();
+            let child_model = state.model.clone();
+            let child_reasoning = state.reasoning.clone();
+            let child_service_tier = state.service_tier.clone();
+            let child_cancellation = cancellation.clone();
+            let child_observer = options.observability.clone();
+            let parent_session_id = session.id().to_owned();
+            let core_handler: phi_js::CoreCapabilityHandler = Arc::new(move |name, arguments| {
+                let host = Arc::clone(&child_host);
+                let registry = child_registry.clone();
+                let workspace = child_workspace.clone();
+                let model = child_model.clone();
+                let reasoning = child_reasoning.clone();
+                let service_tier = child_service_tier.clone();
+                let cancellation = child_cancellation.clone();
+                let observer = child_observer.clone();
+                let parent_session_id = parent_session_id.clone();
+                Box::pin(async move {
+                    if name != "agent.run" {
+                        return Err(agent_error(
+                            "recursive_call",
+                            "subagents cannot spawn subagents",
+                        ));
+                    }
+                    run_child_agent(
+                        host,
+                        registry,
+                        workspace,
+                        model,
+                        reasoning,
+                        service_tier,
+                        arguments,
+                        &cancellation,
+                        observer,
+                        &parent_session_id,
+                    )
+                    .await
+                })
+            });
+            let mut execution = Box::pin(phi_js::execute_with_dispatcher(
                 Arc::clone(&host),
                 &registry.capabilities,
                 HashMap::from([(
@@ -903,6 +961,7 @@ async fn run(
                 code,
                 cancellation,
                 Some(capability_events_tx),
+                Some(core_handler),
             ));
             let mut execution_capabilities = Vec::new();
             let execution_result = loop {
@@ -1003,6 +1062,522 @@ fn drain_steering(receiver: &mut mpsc::UnboundedReceiver<Vec<String>>) -> Vec<St
         queued.extend(messages);
     }
     queued
+}
+
+fn agent_error(code: &str, message: impl std::fmt::Display) -> String {
+    format!("[agent.{code}] {message}")
+}
+
+#[derive(Debug)]
+struct ChildRequest {
+    prompt: String,
+    label: Option<String>,
+    output: Option<Value>,
+}
+
+fn parse_child_request(arguments: Value) -> std::result::Result<ChildRequest, String> {
+    let object = arguments
+        .as_object()
+        .ok_or_else(|| agent_error("invalid_schema", "agent arguments must be an object"))?;
+    let prompt = object
+        .get("prompt")
+        .and_then(Value::as_str)
+        .filter(|prompt| !prompt.is_empty())
+        .ok_or_else(|| agent_error("invalid_schema", "prompt must be a non-empty string"))?
+        .to_owned();
+    let label = match object.get("label") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(label)) => Some(label.clone()),
+        Some(_) => return Err(agent_error("invalid_schema", "label must be a string")),
+    };
+    let output = object
+        .get("output")
+        .filter(|value| !value.is_null())
+        .cloned();
+    if let Some(schema) = &output {
+        validate_schema(schema, "$")?;
+    }
+    Ok(ChildRequest {
+        prompt,
+        label,
+        output,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_child_agent(
+    host: Arc<PluginHost>,
+    mut registry: Registry,
+    workspace: PathBuf,
+    model: String,
+    reasoning: String,
+    service_tier: String,
+    arguments: Value,
+    cancellation: &CancellationToken,
+    observer: Option<Observability>,
+    parent_session_id: &str,
+) -> std::result::Result<Value, String> {
+    let request = parse_child_request(arguments)?;
+    registry
+        .capabilities
+        .retain(|capability| capability.name != "agent.run");
+    let selected = registry
+        .models
+        .iter()
+        .find(|candidate| candidate.id == model)
+        .ok_or_else(|| agent_error("provider_failure", format!("unknown model: {model}")))?;
+    if request.output.is_some() && !selected.strict_json_schema_capable {
+        return Err(agent_error(
+            "unsupported_provider",
+            format!("model {model} does not support strict structured output"),
+        ));
+    }
+
+    let child_id = Uuid::new_v4().to_string();
+    if let Some(observer) = &observer {
+        observer.record(
+            "agent.child_started",
+            "info",
+            json!({
+                "parent_session_id": parent_session_id,
+                "child_id": child_id,
+                "label": request.label,
+            }),
+        );
+    }
+    let result = child_agent_loop(
+        Arc::clone(&host),
+        &registry,
+        &workspace,
+        &child_id,
+        &model,
+        &reasoning,
+        &service_tier,
+        request.prompt,
+        request.output.as_ref(),
+        cancellation,
+    )
+    .await;
+    if let Some(observer) = &observer {
+        observer.record(
+            "agent.child_completed",
+            if result.is_ok() { "info" } else { "error" },
+            json!({
+                "parent_session_id": parent_session_id,
+                "child_id": child_id,
+                "success": result.is_ok(),
+                "error": result.as_ref().err(),
+            }),
+        );
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn child_agent_loop(
+    host: Arc<PluginHost>,
+    registry: &Registry,
+    workspace: &Path,
+    child_id: &str,
+    model: &str,
+    reasoning: &str,
+    service_tier: &str,
+    prompt: String,
+    output_schema: Option<&Value>,
+    cancellation: &CancellationToken,
+) -> std::result::Result<Value, String> {
+    let mut messages = vec![json!({
+        "kind": "message",
+        "role": "user",
+        "content": prompt,
+    })];
+    loop {
+        if cancellation.is_cancelled() {
+            return Err(agent_error("cancelled", "parent call was cancelled"));
+        }
+        let mut stream = host
+            .request_events(
+                "provider.generate",
+                json!({
+                    "sessionId": child_id,
+                    "model": model,
+                    "reasoning": reasoning,
+                    "serviceTier": service_tier,
+                    "instructions": system_prompt(registry),
+                    "messages": messages,
+                    "outputSchema": output_schema,
+                }),
+                cancellation,
+            )
+            .await
+            .map_err(|error| classify_child_error(error.to_string(), cancellation))?;
+        let provider = loop {
+            let event = stream.recv().await.ok_or_else(|| {
+                agent_error(
+                    "incomplete_response",
+                    "provider stream ended without a result",
+                )
+            })?;
+            match event {
+                Err(message) => return Err(classify_child_error(message, cancellation)),
+                Ok(HostEvent::Event { .. }) => {}
+                Ok(HostEvent::Result(value)) => {
+                    break serde_json::from_value::<ProviderResult>(value).map_err(|error| {
+                        agent_error(
+                            "incomplete_response",
+                            format!("invalid provider result: {error}"),
+                        )
+                    })?;
+                }
+            }
+        };
+        messages.extend(provider.messages);
+        for call in &provider.tool_calls {
+            messages.push(json!({
+                "kind": "tool_call",
+                "call_id": call.call_id,
+                "name": call.name,
+                "arguments": call.arguments,
+            }));
+        }
+        if provider.tool_calls.is_empty() {
+            if !provider.turn_complete {
+                continue;
+            }
+            return match output_schema {
+                None => Ok(Value::String(provider.output)),
+                Some(schema) => {
+                    let value: Value = serde_json::from_str(&provider.output).map_err(|error| {
+                        agent_error(
+                            "invalid_json",
+                            format!("structured output is not JSON: {error}"),
+                        )
+                    })?;
+                    validate_instance(schema, &value, "$", "$output")?;
+                    Ok(value)
+                }
+            };
+        }
+        for call in provider.tool_calls {
+            if call.name != "execute" {
+                return Err(agent_error(
+                    "provider_failure",
+                    format!("provider requested unsupported tool: {}", call.name),
+                ));
+            }
+            let arguments: Value = serde_json::from_str(&call.arguments).map_err(|error| {
+                agent_error(
+                    "provider_failure",
+                    format!("invalid execute arguments: {error}"),
+                )
+            })?;
+            let code = arguments["code"].as_str().ok_or_else(|| {
+                agent_error("provider_failure", "execute requires a string code field")
+            })?;
+            let core_values = HashMap::from([(
+                "phi.session".into(),
+                json!({
+                    "id": child_id,
+                    "cwd": workspace,
+                    "model": model,
+                    "reasoning": reasoning,
+                    "serviceTier": service_tier,
+                }),
+            )]);
+            let result = execute_child_javascript(
+                Arc::clone(&host),
+                registry.capabilities.clone(),
+                core_values,
+                code.to_owned(),
+                cancellation.clone(),
+            )
+            .await;
+            let value = match result {
+                Ok(value) => value,
+                Err(_) if cancellation.is_cancelled() => {
+                    return Err(agent_error("cancelled", "parent call was cancelled"));
+                }
+                Err(error) => json!({ "error": format!("{error:#}") }),
+            };
+            let (_, text) = limit_execute_output(value, &[])
+                .map_err(|error| agent_error("provider_failure", format!("{error:#}")))?;
+            messages.push(json!({
+                "kind": "tool_result",
+                "call_id": call.call_id,
+                "name": "execute",
+                "content": text,
+            }));
+        }
+    }
+}
+
+async fn execute_child_javascript(
+    host: Arc<PluginHost>,
+    capabilities: Vec<phi_js::CapabilitySpec>,
+    core_values: HashMap<String, Value>,
+    code: String,
+    cancellation: CancellationToken,
+) -> Result<Value> {
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        runtime.block_on(phi_js::execute(
+            host,
+            &capabilities,
+            core_values,
+            &code,
+            &cancellation,
+        ))
+    })
+    .await
+    .context("child JavaScript worker stopped")?
+}
+
+fn classify_child_error(message: String, cancellation: &CancellationToken) -> String {
+    if cancellation.is_cancelled() || message.to_ascii_lowercase().contains("abort") {
+        agent_error("cancelled", "parent call was cancelled")
+    } else if message.starts_with("[agent.refusal]") {
+        message
+    } else if message.to_ascii_lowercase().contains("incomplete") {
+        agent_error("incomplete_response", message)
+    } else {
+        agent_error("provider_failure", message)
+    }
+}
+
+fn validate_schema(schema: &Value, path: &str) -> std::result::Result<(), String> {
+    let object = schema
+        .as_object()
+        .ok_or_else(|| agent_error("invalid_schema", format!("{path} must be a schema object")))?;
+    const SUPPORTED: &[&str] = &[
+        "type",
+        "properties",
+        "required",
+        "additionalProperties",
+        "items",
+        "enum",
+        "const",
+        "anyOf",
+        "description",
+        "title",
+        "$defs",
+        "$ref",
+    ];
+    if let Some(keyword) = object.keys().find(|key| !SUPPORTED.contains(&key.as_str())) {
+        return Err(agent_error(
+            "invalid_schema",
+            format!("{path} uses unsupported keyword {keyword}"),
+        ));
+    }
+    if object.contains_key("$ref") {
+        return Err(agent_error(
+            "invalid_schema",
+            format!("{path} uses unsupported $ref resolution"),
+        ));
+    }
+    if let Some(kind) = object.get("type") {
+        let valid = |kind: &str| {
+            matches!(
+                kind,
+                "object" | "array" | "string" | "number" | "integer" | "boolean" | "null"
+            )
+        };
+        match kind {
+            Value::String(kind) if valid(kind) => {}
+            Value::Array(kinds)
+                if !kinds.is_empty()
+                    && kinds.iter().all(|kind| kind.as_str().is_some_and(valid)) => {}
+            _ => {
+                return Err(agent_error(
+                    "invalid_schema",
+                    format!("{path}.type is invalid"),
+                ));
+            }
+        }
+    }
+    if let Some(properties) = object.get("properties") {
+        let properties = properties.as_object().ok_or_else(|| {
+            agent_error(
+                "invalid_schema",
+                format!("{path}.properties must be an object"),
+            )
+        })?;
+        for (name, property) in properties {
+            validate_schema(property, &format!("{path}.properties.{name}"))?;
+        }
+    }
+    if let Some(required) = object.get("required") {
+        let valid = required
+            .as_array()
+            .is_some_and(|items| items.iter().all(Value::is_string));
+        if !valid {
+            return Err(agent_error(
+                "invalid_schema",
+                format!("{path}.required must be an array of strings"),
+            ));
+        }
+    }
+    if let (Some(properties), Some(required)) = (
+        object.get("properties").and_then(Value::as_object),
+        object.get("required").and_then(Value::as_array),
+    ) {
+        let required = required
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<HashSet<_>>();
+        if let Some(name) = properties
+            .keys()
+            .find(|name| !required.contains(name.as_str()))
+        {
+            return Err(agent_error(
+                "invalid_schema",
+                format!("{path}.required must include property {name} for strict output"),
+            ));
+        }
+    }
+    if let Some(additional) = object.get("additionalProperties")
+        && !additional.is_boolean()
+    {
+        return Err(agent_error(
+            "invalid_schema",
+            format!("{path}.additionalProperties must be boolean"),
+        ));
+    }
+    if let Some(items) = object.get("items") {
+        validate_schema(items, &format!("{path}.items"))?;
+    }
+    if let Some(any_of) = object.get("anyOf") {
+        let variants = any_of
+            .as_array()
+            .filter(|items| !items.is_empty())
+            .ok_or_else(|| {
+                agent_error(
+                    "invalid_schema",
+                    format!("{path}.anyOf must be a non-empty array"),
+                )
+            })?;
+        for (index, variant) in variants.iter().enumerate() {
+            validate_schema(variant, &format!("{path}.anyOf[{index}]"))?;
+        }
+    }
+    if let Some(values) = object.get("enum")
+        && values.as_array().is_none_or(Vec::is_empty)
+    {
+        return Err(agent_error(
+            "invalid_schema",
+            format!("{path}.enum must be a non-empty array"),
+        ));
+    }
+    if let Some(definitions) = object.get("$defs") {
+        let definitions = definitions.as_object().ok_or_else(|| {
+            agent_error("invalid_schema", format!("{path}.$defs must be an object"))
+        })?;
+        for (name, definition) in definitions {
+            validate_schema(definition, &format!("{path}.$defs.{name}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_instance(
+    schema: &Value,
+    value: &Value,
+    schema_path: &str,
+    value_path: &str,
+) -> std::result::Result<(), String> {
+    let object = schema
+        .as_object()
+        .expect("schema validated before instance");
+    if let Some(expected) = object.get("const")
+        && value != expected
+    {
+        return Err(agent_error(
+            "schema_validation_failed",
+            format!("{value_path} does not equal {schema_path}.const"),
+        ));
+    }
+    if let Some(values) = object.get("enum").and_then(Value::as_array)
+        && !values.contains(value)
+    {
+        return Err(agent_error(
+            "schema_validation_failed",
+            format!("{value_path} is not in {schema_path}.enum"),
+        ));
+    }
+    if let Some(variants) = object.get("anyOf").and_then(Value::as_array)
+        && variants
+            .iter()
+            .all(|variant| validate_instance(variant, value, schema_path, value_path).is_err())
+    {
+        return Err(agent_error(
+            "schema_validation_failed",
+            format!("{value_path} does not match any {schema_path}.anyOf variant"),
+        ));
+    }
+    if let Some(kinds) = object.get("type") {
+        let matches_kind = |kind: &str| match kind {
+            "object" => value.is_object(),
+            "array" => value.is_array(),
+            "string" => value.is_string(),
+            "number" => value.is_number(),
+            "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+            "boolean" => value.is_boolean(),
+            "null" => value.is_null(),
+            _ => false,
+        };
+        let valid = kinds.as_str().is_some_and(matches_kind)
+            || kinds
+                .as_array()
+                .is_some_and(|kinds| kinds.iter().filter_map(Value::as_str).any(matches_kind));
+        if !valid {
+            return Err(agent_error(
+                "schema_validation_failed",
+                format!("{value_path} has the wrong type"),
+            ));
+        }
+    }
+    if let Some(properties) = object.get("properties").and_then(Value::as_object)
+        && let Some(instance) = value.as_object()
+    {
+        if let Some(required) = object.get("required").and_then(Value::as_array) {
+            for name in required.iter().filter_map(Value::as_str) {
+                if !instance.contains_key(name) {
+                    return Err(agent_error(
+                        "schema_validation_failed",
+                        format!("{value_path}.{name} is required"),
+                    ));
+                }
+            }
+        }
+        if object.get("additionalProperties") == Some(&Value::Bool(false))
+            && let Some(name) = instance.keys().find(|name| !properties.contains_key(*name))
+        {
+            return Err(agent_error(
+                "schema_validation_failed",
+                format!("{value_path}.{name} is not allowed"),
+            ));
+        }
+        for (name, property_schema) in properties {
+            if let Some(property) = instance.get(name) {
+                validate_instance(
+                    property_schema,
+                    property,
+                    &format!("{schema_path}.properties.{name}"),
+                    &format!("{value_path}.{name}"),
+                )?;
+            }
+        }
+    }
+    if let (Some(items), Some(values)) = (object.get("items"), value.as_array()) {
+        for (index, item) in values.iter().enumerate() {
+            validate_instance(
+                items,
+                item,
+                &format!("{schema_path}.items"),
+                &format!("{value_path}[{index}]"),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn resolve_session(options: &RunOptions) -> Result<(phi_core::session::Session, SessionState)> {
@@ -1120,6 +1695,9 @@ fn system_prompt(registry: &Registry) -> String {
     format!(
         "You are Phi, a code-mode agent. Your only tool is `execute({{code}})`. \
 `code` must contain JavaScript statements forming an async function body, never shell syntax. \
+Keep working until the user's objective is complete. Send progress as commentary. Emit a final \
+answer only when the objective is complete or a concrete blocker requires user input. Do not \
+launch another agent harness, including Codex or Phi, through `process.exec` to delegate the task. \
 Use the frozen global APIs below for every external action. For example, call \
 `await web.search({{query: \"...\"}})` for web search or \
 `await process.exec({{command: \"...\"}})` when JavaScript needs to run a shell command. \
@@ -1137,6 +1715,7 @@ fn host_runtime_event(name: &str, value: Value) -> Option<RuntimeEvent> {
         "commentary_delta" => Some(RuntimeEvent::CommentaryDelta {
             content: value.as_str().unwrap_or_default().into(),
         }),
+        "commentary_started" => Some(RuntimeEvent::CommentaryStarted),
         "retry_status" if value["state"] == "working" => Some(RuntimeEvent::ActivityChanged {
             activity: "working".into(),
         }),
@@ -1420,7 +1999,7 @@ fn protocol_model(model: &phi_js::ModelSpec) -> ModelSpec {
         description: model.description.clone(),
         context_window: model.context_window,
         compaction_token_limit: model.context_window,
-        strict_json_schema_capable: false,
+        strict_json_schema_capable: model.strict_json_schema_capable,
         function_tools: true,
         hosted_tools: Vec::new(),
         reasoning: model
@@ -1465,6 +2044,7 @@ fn builtin_models() -> Vec<ModelSpec> {
                 .collect(),
             default_service_tier: "default".into(),
             service_tiers: vec!["default".into(), "fast".into()],
+            strict_json_schema_capable: true,
         })
     })
     .collect()
@@ -1503,6 +2083,267 @@ fn commands() -> Vec<CommandSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn child_test_host(cwd: &Path) -> (tempfile::TempDir, Arc<PluginHost>, Registry) {
+        let state = tempfile::tempdir().unwrap();
+        let config = state.path().join("config.js");
+        std::fs::write(
+            &config,
+            r#"
+export default {
+  model: "test-model",
+  reasoning: "low",
+  serviceTier: "default",
+  plugins: [{
+    name: "test",
+    capabilities: [{
+      name: "fixture.read",
+      signature: "fixture.read()",
+      description: "Read a fixture.",
+      returns: "{ value }.",
+      errors: "Never fails.",
+      async run() { return { value: "isolated" }; },
+    }],
+    providers: [{
+      name: "test-provider",
+      async generate(params, context) {
+        const prompt = params.messages.find((message) => message.role === "user")?.content;
+        if (prompt === "cancel") {
+          await new Promise((resolve, reject) => {
+            context.signal.addEventListener("abort", reject, { once: true });
+          });
+        }
+        if (prompt === "structured") {
+          return { output: '{"answer":"ok"}', turnComplete: true, messages: [] };
+        }
+        if (prompt === "bad-json") {
+          return { output: 'not json', turnComplete: true, messages: [] };
+        }
+        if (prompt === "wrong-shape") {
+          return { output: '{"answer":7}', turnComplete: true, messages: [] };
+        }
+        if (prompt === "refusal") throw new Error("[agent.refusal] no");
+        if (prompt === "incomplete") throw new Error("response incomplete");
+        const results = params.messages.filter((message) => message.kind === "tool_result");
+        if (results.length === 0) {
+          return {
+            toolCalls: [{ callId: "first", name: "execute", arguments: JSON.stringify({ code: "return await fixture.read();" }) }],
+            messages: [],
+          };
+        }
+        if (results.length === 1) {
+          return {
+            toolCalls: [{ callId: "second", name: "execute", arguments: JSON.stringify({ code: "return {agentType: typeof agent, fixture: await fixture.read()};" }) }],
+            messages: [],
+          };
+        }
+        return { output: results[1].content, turnComplete: true, messages: [] };
+      },
+    }],
+    models: [{
+      id: "test-model",
+      label: "test-model",
+      description: "test",
+      provider: "test-provider",
+      contextWindow: 10000,
+      defaultReasoning: "low",
+      reasoning: ["low"],
+      defaultServiceTier: "default",
+      serviceTiers: ["default"],
+      strictJsonSchemaCapable: true,
+    }],
+  }],
+};
+"#,
+        )
+        .unwrap();
+        let import_map = state.path().join("import_map.json");
+        std::fs::write(&import_map, r#"{"imports":{}}"#).unwrap();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let host = PluginHost::start(
+            &root.join("js/host.js"),
+            &config,
+            cwd,
+            state.path(),
+            &import_map,
+            &state.path().join("deno.lock"),
+        )
+        .await
+        .unwrap();
+        let registry = host.registry().clone();
+        (state, host, registry)
+    }
+
+    async fn run_test_child(
+        host: Arc<PluginHost>,
+        registry: Registry,
+        cwd: &Path,
+        prompt: &str,
+        output: Option<Value>,
+    ) -> std::result::Result<Value, String> {
+        let mut arguments = json!({ "prompt": prompt });
+        if let Some(output) = output {
+            arguments["output"] = output;
+        }
+        run_child_agent(
+            host,
+            registry,
+            cwd.to_owned(),
+            "test-model".into(),
+            "low".into(),
+            "default".into(),
+            arguments,
+            &CancellationToken::new(),
+            None,
+            "parent",
+        )
+        .await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn child_agents_use_tools_across_turns_and_return_strict_json() {
+        let cwd = tempfile::tempdir().unwrap();
+        let (_state, host, registry) = child_test_host(cwd.path()).await;
+        let cancellation = CancellationToken::new();
+        let plain = run_child_agent(
+            Arc::clone(&host),
+            registry.clone(),
+            cwd.path().to_owned(),
+            "test-model".into(),
+            "low".into(),
+            "default".into(),
+            json!({ "prompt": "tools", "label": "not model input" }),
+            &cancellation,
+            None,
+            "parent",
+        )
+        .await
+        .unwrap();
+        let plain: Value = serde_json::from_str(plain.as_str().unwrap()).unwrap();
+        assert_eq!(plain["agentType"], "undefined");
+        assert_eq!(plain["fixture"]["value"], "isolated");
+
+        let structured = run_child_agent(
+            host,
+            registry,
+            cwd.path().to_owned(),
+            "test-model".into(),
+            "low".into(),
+            "default".into(),
+            json!({
+                "prompt": "structured",
+                "output": {
+                    "type": "object",
+                    "properties": { "answer": { "type": "string" } },
+                    "required": ["answer"],
+                    "additionalProperties": false
+                }
+            }),
+            &cancellation,
+            None,
+            "parent",
+        )
+        .await
+        .unwrap();
+        assert_eq!(structured, json!({ "answer": "ok" }));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn concurrent_child_agents_can_execute_javascript() {
+        let cwd = tempfile::tempdir().unwrap();
+        let (_state, host, registry) = child_test_host(cwd.path()).await;
+        let left = run_test_child(
+            Arc::clone(&host),
+            registry.clone(),
+            cwd.path(),
+            "tools",
+            None,
+        );
+        let right = run_test_child(host, registry, cwd.path(), "tools", None);
+        let (left, right) = tokio::join!(left, right);
+        assert!(left.is_ok(), "{left:?}");
+        assert!(right.is_ok(), "{right:?}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn parent_cancellation_aborts_a_child_provider_call() {
+        let cwd = tempfile::tempdir().unwrap();
+        let (_state, host, registry) = child_test_host(cwd.path()).await;
+        let cancellation = CancellationToken::new();
+        let cancel = cancellation.clone();
+        let child = run_child_agent(
+            host,
+            registry,
+            cwd.path().to_owned(),
+            "test-model".into(),
+            "low".into(),
+            "default".into(),
+            json!({ "prompt": "cancel" }),
+            &cancellation,
+            None,
+            "parent",
+        );
+        let cancellation_task = async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            cancel.cancel();
+        };
+        let (result, ()) = tokio::join!(child, cancellation_task);
+        assert!(result.unwrap_err().starts_with("[agent.cancelled]"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn child_agent_classifies_structured_provider_failures() {
+        let cwd = tempfile::tempdir().unwrap();
+        let (_state, host, registry) = child_test_host(cwd.path()).await;
+        let schema = json!({
+            "type": "object",
+            "properties": { "answer": { "type": "string" } },
+            "required": ["answer"],
+            "additionalProperties": false
+        });
+        for (prompt, code) in [
+            ("bad-json", "invalid_json"),
+            ("wrong-shape", "schema_validation_failed"),
+            ("refusal", "refusal"),
+            ("incomplete", "incomplete_response"),
+        ] {
+            let error = run_test_child(
+                Arc::clone(&host),
+                registry.clone(),
+                cwd.path(),
+                prompt,
+                Some(schema.clone()),
+            )
+            .await
+            .unwrap_err();
+            assert!(error.starts_with(&format!("[agent.{code}]")), "{error}");
+        }
+
+        let mut unsupported = registry.clone();
+        unsupported.models[0].strict_json_schema_capable = false;
+        let error = run_test_child(
+            Arc::clone(&host),
+            unsupported,
+            cwd.path(),
+            "structured",
+            Some(schema.clone()),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.starts_with("[agent.unsupported_provider]"));
+
+        let left = run_test_child(
+            Arc::clone(&host),
+            registry.clone(),
+            cwd.path(),
+            "structured",
+            Some(schema.clone()),
+        );
+        let right = run_test_child(host, registry, cwd.path(), "structured", Some(schema));
+        let (left, right) = tokio::join!(left, right);
+        assert_eq!(left.unwrap(), json!({ "answer": "ok" }));
+        assert_eq!(right.unwrap(), json!({ "answer": "ok" }));
+    }
 
     #[test]
     fn model_command_accepts_picker_arguments() {
@@ -1553,6 +2394,9 @@ mod tests {
             "JSON-compatible",
             "never shell syntax",
             "process.exec",
+            "Keep working until",
+            "progress as commentary",
+            "Do not launch another agent harness",
         ] {
             assert!(prompt.contains(expected), "missing {expected}");
         }
@@ -1619,6 +2463,63 @@ mod tests {
         let (result, text) = limit_execute_output(expected.clone(), &[]).unwrap();
         assert_eq!(result, expected);
         assert_eq!(text, serde_json::to_string(&expected).unwrap());
+    }
+
+    #[test]
+    fn agent_contract_validates_arguments_and_supported_schemas() {
+        let request = parse_child_request(json!({
+            "prompt": "Return a record",
+            "label": "local trace only",
+            "output": {
+                "type": "object",
+                "properties": { "name": { "type": "string" } },
+                "required": ["name"],
+                "additionalProperties": false
+            }
+        }))
+        .unwrap();
+        assert_eq!(request.prompt, "Return a record");
+        assert_eq!(request.label.as_deref(), Some("local trace only"));
+        let schema = request.output.unwrap();
+        validate_instance(&schema, &json!({ "name": "Phi" }), "$", "$output").unwrap();
+        let error = validate_instance(
+            &schema,
+            &json!({ "name": 7, "extra": true }),
+            "$",
+            "$output",
+        )
+        .unwrap_err();
+        assert!(error.starts_with("[agent.schema_validation_failed]"));
+
+        for arguments in [
+            json!({}),
+            json!({ "prompt": "" }),
+            json!({ "prompt": "ok", "label": 3 }),
+            json!({ "prompt": "ok", "output": { "type": "mystery" } }),
+            json!({ "prompt": "ok", "output": { "pattern": "x" } }),
+        ] {
+            assert!(parse_child_request(arguments).is_err());
+        }
+    }
+
+    #[test]
+    fn agent_error_categories_are_stable() {
+        for code in [
+            "provider_failure",
+            "cancelled",
+            "refusal",
+            "invalid_schema",
+            "invalid_json",
+            "schema_validation_failed",
+            "incomplete_response",
+            "unsupported_provider",
+            "recursive_call",
+        ] {
+            assert_eq!(
+                agent_error(code, "detail"),
+                format!("[agent.{code}] detail")
+            );
+        }
     }
 
     #[test]
@@ -1730,6 +2631,7 @@ mod tests {
                 reasoning: vec!["medium".into(), "high".into()],
                 default_service_tier: "default".into(),
                 service_tiers: vec!["default".into(), "fast".into()],
+                strict_json_schema_capable: false,
             }],
         };
         let selected = SessionState {

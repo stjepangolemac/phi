@@ -15,3 +15,5 @@ Read only the references needed:
 - [operations](references/operations.md) for validation, observability, cancellation, installation, and troubleshooting.
 
 Keep changes narrow. Validate `config.js` with `phi check-config`, then start a new turn so the persistent host reloads it. Update `README.md` and these references whenever paths, CLI commands, extension contracts, or source rules change.
+
+Generated JavaScript may call `agent(prompt, { label?, output? })`. Treat it as a core capability, not a plugin: every child gets isolated conversation state and all configured capabilities except `agent()`, inherits the active model settings and working directory, and follows parent cancellation. The optional `output` is a strict JSON Schema and returns locally validated parsed JSON; `label` is tracing-only and must not be added to model input.

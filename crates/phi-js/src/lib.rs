@@ -1,6 +1,8 @@
 use std::{
     collections::HashMap,
+    future::Future,
     path::{Path, PathBuf},
+    pin::Pin,
     rc::Rc,
     sync::{
         Arc,
@@ -45,7 +47,13 @@ pub struct ModelSpec {
     pub reasoning: Vec<String>,
     pub default_service_tier: String,
     pub service_tiers: Vec<String>,
+    #[serde(default)]
+    pub strict_json_schema_capable: bool,
 }
+
+pub type CoreCapabilityFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + 'static>>;
+pub type CoreCapabilityHandler =
+    Arc<dyn Fn(String, Value) -> CoreCapabilityFuture + Send + Sync + 'static>;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -359,6 +367,7 @@ struct Dispatcher {
     host: Arc<PluginHost>,
     cancellation: CancellationToken,
     core_values: Arc<HashMap<String, Value>>,
+    core_handler: Option<CoreCapabilityHandler>,
     events: Option<mpsc::UnboundedSender<ExecutionEvent>>,
     next_call_id: Arc<AtomicU64>,
 }
@@ -386,6 +395,26 @@ async fn op_capability_call(
     if let Some(value) = dispatcher.core_values.get(&name) {
         send_capability_completed(&dispatcher, call_id, name, started, None);
         return Ok(value.clone());
+    }
+    if let Some(handler) = &dispatcher.core_handler
+        && name == "agent.run"
+    {
+        return match handler(name.clone(), arguments).await {
+            Ok(value) => {
+                send_capability_completed(&dispatcher, call_id, name, started, None);
+                Ok(value)
+            }
+            Err(message) => {
+                send_capability_completed(
+                    &dispatcher,
+                    call_id,
+                    name,
+                    started,
+                    Some(message.clone()),
+                );
+                Err(deno_error::JsErrorBox::generic(message))
+            }
+        };
     }
     let mut events = match dispatcher
         .host
@@ -478,10 +507,32 @@ pub async fn execute_with_events(
     cancellation: &CancellationToken,
     events: Option<mpsc::UnboundedSender<ExecutionEvent>>,
 ) -> Result<Value> {
+    execute_with_dispatcher(
+        host,
+        capabilities,
+        core_values,
+        code,
+        cancellation,
+        events,
+        None,
+    )
+    .await
+}
+
+pub async fn execute_with_dispatcher(
+    host: Arc<PluginHost>,
+    capabilities: &[CapabilitySpec],
+    core_values: HashMap<String, Value>,
+    code: &str,
+    cancellation: &CancellationToken,
+    events: Option<mpsc::UnboundedSender<ExecutionEvent>>,
+    core_handler: Option<CoreCapabilityHandler>,
+) -> Result<Value> {
     let dispatcher = Dispatcher {
         host: Arc::clone(&host),
         cancellation: cancellation.clone(),
         core_values: Arc::new(core_values),
+        core_handler,
         events,
         next_call_id: Arc::new(AtomicU64::new(1)),
     };
@@ -561,6 +612,9 @@ fn execution_snapshot() -> &'static [u8] {
 fn bootstrap_source(capabilities: &[CapabilitySpec]) -> Result<String> {
     let mut namespaces: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
     for capability in capabilities {
+        if capability.name == "agent.run" {
+            continue;
+        }
         let Some((namespace, method)) = capability.name.split_once('.') else {
             bail!("capability name must be namespaced: {}", capability.name);
         };
@@ -573,6 +627,14 @@ fn bootstrap_source(capabilities: &[CapabilitySpec]) -> Result<String> {
             .push((method, capability.name.as_str()));
     }
     let mut source = String::from("((call) => {\n");
+    if capabilities
+        .iter()
+        .any(|capability| capability.name == "agent.run")
+    {
+        source.push_str(
+            "const agent = Object.freeze((prompt, options = {}) => { if (typeof prompt !== 'string') return Promise.reject(new TypeError('agent prompt must be a string')); if (options === null || typeof options !== 'object' || Array.isArray(options)) return Promise.reject(new TypeError('agent options must be an object')); return call('agent.run', Object.assign({}, options, {prompt})); }); Object.defineProperty(globalThis, 'agent', {value: agent, enumerable: true});\n",
+        );
+    }
     for (namespace, methods) in namespaces {
         source.push_str("{\nconst ns = Object.create(null);\n");
         for (method, name) in methods {
@@ -781,6 +843,39 @@ return results.map(result => result.status);
             .collect::<Vec<_>>();
         assert!(completed.contains(&("cap-1", false)));
         assert!(completed.contains(&("cap-2", true)));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn core_agent_is_positional_and_bypasses_the_plugin_host() {
+        let cwd = tempfile::tempdir().unwrap();
+        let (_state, host) = host(cwd.path()).await;
+        let capability = CapabilitySpec {
+            name: "agent.run".into(),
+            signature: "agent(prompt, { label?, output? })".into(),
+            description: "test".into(),
+            returns: "test".into(),
+            errors: "test".into(),
+        };
+        let handler: CoreCapabilityHandler = Arc::new(|name, arguments| {
+            Box::pin(async move {
+                assert_eq!(name, "agent.run");
+                Ok(arguments)
+            })
+        });
+        let value = execute_with_dispatcher(
+            host,
+            &[capability],
+            HashMap::new(),
+            r#"return await agent("inspect", {label: "trace", output: {type: "string"}});"#,
+            &CancellationToken::new(),
+            None,
+            Some(handler),
+        )
+        .await
+        .unwrap();
+        assert_eq!(value["prompt"], "inspect");
+        assert_eq!(value["label"], "trace");
+        assert_eq!(value["output"]["type"], "string");
     }
 
     #[tokio::test(flavor = "current_thread")]

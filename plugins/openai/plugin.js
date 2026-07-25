@@ -22,7 +22,9 @@ const NON_RETRYABLE_STREAM_CODES = new Set([
 
 function authPath() {
   const home = Deno.env.get("HOME");
-  if (!home) throw new Error("HOME is not set; cannot locate ~/.codex/auth.json");
+  if (!home) {
+    throw new Error("HOME is not set; cannot locate ~/.codex/auth.json");
+  }
   return `${home}/.codex/auth.json`;
 }
 
@@ -33,7 +35,8 @@ function jwtExpiresSoon(token) {
     const decoded = JSON.parse(
       atob(payload.replaceAll("-", "+").replaceAll("_", "/")),
     );
-    return typeof decoded.exp === "number" && decoded.exp <= Date.now() / 1000 + 60;
+    return typeof decoded.exp === "number" &&
+      decoded.exp <= Date.now() / 1000 + 60;
   } catch {
     return false;
   }
@@ -59,7 +62,9 @@ async function loadAuth(signal) {
   if (jwtExpiresSoon(accessToken)) {
     const refreshToken = auth?.tokens?.refresh_token;
     if (!refreshToken) {
-      throw new Error("OpenAI ChatGPT login expired. Sign in with Codex again.");
+      throw new Error(
+        "OpenAI ChatGPT login expired. Sign in with Codex again.",
+      );
     }
     const response = await fetch(REFRESH_URL, {
       method: "POST",
@@ -72,11 +77,15 @@ async function loadAuth(signal) {
       }),
     });
     if (!response.ok) {
-      throw new Error("OpenAI ChatGPT login expired. Sign in with Codex again.");
+      throw new Error(
+        "OpenAI ChatGPT login expired. Sign in with Codex again.",
+      );
     }
     const refreshed = await response.json();
     auth.tokens.access_token = refreshed.access_token;
-    if (refreshed.refresh_token) auth.tokens.refresh_token = refreshed.refresh_token;
+    if (refreshed.refresh_token) {
+      auth.tokens.refresh_token = refreshed.refresh_token;
+    }
     const temporary = `${path}.phi-${crypto.randomUUID()}`;
     await Deno.writeTextFile(temporary, `${JSON.stringify(auth, null, 2)}\n`, {
       mode: 0o600,
@@ -103,6 +112,7 @@ function inputItems(messages) {
       return [{
         type: "message",
         role: message.role,
+        ...(message.phase ? { phase: message.phase } : {}),
         content: [{
           type: message.role === "assistant" ? "output_text" : "input_text",
           text: message.content,
@@ -208,7 +218,9 @@ export async function readSse(response, onEvent) {
   if (!response.ok) {
     const detail = await response.text();
     if (response.status === 401 || response.status === 403) {
-      throw new Error("OpenAI ChatGPT login was rejected. Sign in with Codex again.");
+      throw new Error(
+        "OpenAI ChatGPT login was rejected. Sign in with Codex again.",
+      );
     }
     throw new ResponsesRequestError(response.status, detail);
   }
@@ -237,7 +249,10 @@ export async function readSse(response, onEvent) {
     onEvent(event);
   };
   for await (const chunk of response.body) {
-    buffered += decoder.decode(chunk, { stream: true }).replaceAll("\r\n", "\n");
+    buffered += decoder.decode(chunk, { stream: true }).replaceAll(
+      "\r\n",
+      "\n",
+    );
     while (true) {
       const boundary = buffered.indexOf("\n\n");
       if (boundary < 0) break;
@@ -256,7 +271,7 @@ function executeTool() {
     type: "function",
     name: "execute",
     description:
-      "Run JavaScript in a fresh isolate. The code must be JavaScript, never shell syntax. Call registered globals inside it for every external action, for example await web.search({query: \"...\"}) or await process.exec({command: \"...\"}), then return compact JSON.",
+      'Run JavaScript in a fresh isolate. The code must be JavaScript, never shell syntax. Call registered globals inside it for every external action, for example await web.search({query: "..."}) or await process.exec({command: "..."}), then return compact JSON.',
     strict: true,
     parameters: {
       type: "object",
@@ -269,6 +284,74 @@ function executeTool() {
       },
       required: ["code"],
       additionalProperties: false,
+    },
+  };
+}
+
+export function responseAccumulator(emit) {
+  const completed = [];
+  const output = [];
+  const toolCalls = [];
+  const phases = new Map();
+  let usage = null;
+  let emitted = false;
+  let refusal = null;
+  return {
+    accept(event) {
+      if (
+        event.type === "response.output_item.added" &&
+        event.item?.type === "message"
+      ) {
+        phases.set(event.item.id, event.item.phase);
+        if (event.item.phase === "commentary") {
+          emit?.("commentary_started", true);
+        }
+      }
+      if (event.type === "response.output_text.delta") {
+        emitted = true;
+        const phase = phases.get(event.item_id);
+        emit?.(
+          phase === "commentary" ? "commentary_delta" : "model_delta",
+          event.delta,
+        );
+      } else if (event.type === "response.reasoning_summary_text.delta") {
+        emitted = true;
+        emit?.("reasoning_delta", event.delta);
+      }
+      if (event.type === "response.output_item.done" && event.item) {
+        completed.push(event.item);
+        if (event.item.type === "message") {
+          const refused = (event.item.content ?? []).find((part) =>
+            part.type === "refusal"
+          );
+          if (refused) refusal = refused.refusal ?? refused.text ?? "refused";
+          const text = (event.item.content ?? []).map((part) => part.text ?? "")
+            .join("");
+          if (text && event.item.phase !== "commentary") output.push(text);
+        } else if (event.item.type === "function_call") {
+          toolCalls.push({
+            callId: event.item.call_id,
+            name: event.item.name,
+            arguments: event.item.arguments,
+          });
+        }
+      }
+      if (event.type === "response.completed") {
+        usage = event.response?.usage ?? null;
+      }
+    },
+    result() {
+      return {
+        completed,
+        output: output.join(""),
+        toolCalls,
+        usage,
+        emitted,
+        turnComplete: completed.some((item) =>
+          item.type === "message" && item.phase !== "commentary"
+        ),
+        refusal,
+      };
     },
   };
 }
@@ -296,40 +379,16 @@ async function responsesRequestOnce(body, { signal, emit }) {
     failure.retryKind = "request";
     throw failure;
   }
-  const completed = [];
-  const output = [];
-  const toolCalls = [];
-  let usage = null;
-  let emitted = false;
+  const accumulator = responseAccumulator(emit);
   try {
-    await readSse(response, (event) => {
-      if (event.type === "response.output_text.delta") {
-        emitted = true;
-        emit?.("model_delta", event.delta);
-      } else if (event.type === "response.reasoning_summary_text.delta") {
-        emitted = true;
-        emit?.("reasoning_delta", event.delta);
-      }
-      if (event.type === "response.output_item.done" && event.item) {
-        completed.push(event.item);
-        if (event.item.type === "message") {
-          const text = (event.item.content ?? []).map((part) => part.text ?? "").join("");
-          if (text) output.push(text);
-        } else if (event.item.type === "function_call") {
-          toolCalls.push({
-            callId: event.item.call_id,
-            name: event.item.name,
-            arguments: event.item.arguments,
-          });
-        }
-      }
-      if (event.type === "response.completed") usage = event.response?.usage ?? null;
-    });
+    await readSse(response, (event) => accumulator.accept(event));
   } catch (error) {
-    if (error.retryKind === "stream") error.replaySafe = !emitted;
+    if (error.retryKind === "stream") {
+      error.replaySafe = !accumulator.result().emitted;
+    }
     throw error;
   }
-  return { completed, output: output.join(""), toolCalls, usage };
+  return accumulator.result();
 }
 
 function retryBackoffMs(attempt, random) {
@@ -420,6 +479,7 @@ function model(id, description, defaultReasoning) {
     reasoning: ["low", "medium", "high", "xhigh", "max"],
     defaultServiceTier: "default",
     serviceTiers: ["default", "fast"],
+    strictJsonSchemaCapable: true,
     capabilities: ["web.search"],
     contextManagement: [{ type: "compaction" }],
   };
@@ -451,7 +511,10 @@ export default function openaiPlugin() {
           context_management: context.model.contextManagement,
           store: false,
           stream: true,
-          include: ["reasoning.encrypted_content", "web_search_call.action.sources"],
+          include: [
+            "reasoning.encrypted_content",
+            "web_search_call.action.sources",
+          ],
         };
         if (params.serviceTier === "fast") body.service_tier = "priority";
         if (params.outputSchema) {
@@ -465,19 +528,27 @@ export default function openaiPlugin() {
           };
         }
         const result = await responsesRequest(body, context);
+        if (result.refusal) {
+          throw new Error("[agent.refusal] " + result.refusal);
+        }
         return {
           output: result.output,
           toolCalls: result.toolCalls,
+          turnComplete: result.turnComplete,
           usage: result.usage,
           messages: result.completed.flatMap((item) => {
-            if (["reasoning", "compaction", "web_search_call"].includes(item.type)) {
+            if (
+              ["reasoning", "compaction", "web_search_call"].includes(item.type)
+            ) {
               return [{ kind: "provider_item", provider: "openai", item }];
             }
             if (item.type === "message") {
               return [{
                 kind: "message",
                 role: "assistant",
-                content: (item.content ?? []).map((part) => part.text ?? "").join(""),
+                phase: item.phase ?? "final_answer",
+                content: (item.content ?? []).map((part) => part.text ?? "")
+                  .join(""),
               }];
             }
             return [];
@@ -488,14 +559,18 @@ export default function openaiPlugin() {
     capabilities: [{
       name: "web.search",
       signature: "web.search({ query })",
-      description: "Search the live web with OpenAI hosted search and return a cited answer.",
+      description:
+        "Search the live web with OpenAI hosted search and return a cited answer.",
       returns: "{ answer }.",
-      errors: "Fails when query is absent, ChatGPT login is unavailable, or OpenAI rejects the request.",
+      errors:
+        "Fails when query is absent, ChatGPT login is unavailable, or OpenAI rejects the request.",
       async run({ query }, context) {
         if (typeof query !== "string" || query.length === 0) {
           throw new Error("query must be a non-empty string");
         }
-        const selected = context.models.get(context.config.model ?? "gpt-5.6-luna");
+        const selected = context.models.get(
+          context.config.model ?? "gpt-5.6-luna",
+        );
         const result = await responsesRequest({
           model: selected.id,
           instructions:

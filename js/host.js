@@ -6,10 +6,32 @@ const cwd = Deno.args[1];
 const phiHome = Deno.args[2];
 const controllers = new Map();
 const reservedNamespaces = new Set([
-  "Array", "BigInt", "Boolean", "Date", "Deno", "Error", "Function", "JSON",
-  "Map", "Math", "Number", "Object", "Promise", "Proxy", "Reflect", "RegExp",
-  "Set", "String", "Symbol", "WebAssembly", "console", "eval", "fetch",
-  "globalThis", "phi",
+  "Array",
+  "BigInt",
+  "Boolean",
+  "Date",
+  "Deno",
+  "Error",
+  "Function",
+  "JSON",
+  "Map",
+  "Math",
+  "Number",
+  "Object",
+  "Promise",
+  "Proxy",
+  "Reflect",
+  "RegExp",
+  "Set",
+  "String",
+  "Symbol",
+  "WebAssembly",
+  "console",
+  "eval",
+  "fetch",
+  "globalThis",
+  "agent",
+  "phi",
 ]);
 let registry;
 
@@ -24,7 +46,9 @@ function write(message) {
 
 for (const method of ["log", "info", "warn", "error", "debug"]) {
   console[method] = (...values) =>
-    Deno.stderr.writeSync(encoder.encode(`[plugin] ${values.map(String).join(" ")}\n`));
+    Deno.stderr.writeSync(
+      encoder.encode(`[plugin] ${values.map(String).join(" ")}\n`),
+    );
 }
 
 function assertString(value, label) {
@@ -34,12 +58,16 @@ function assertString(value, label) {
 }
 
 async function loadRegistry() {
-  const url = new URL(`file://${configPath.startsWith("/") ? "" : "/"}${configPath}`);
+  const url = new URL(
+    `file://${configPath.startsWith("/") ? "" : "/"}${configPath}`,
+  );
   url.searchParams.set("reload", crypto.randomUUID());
   const module = await import(url.href);
   const config = module.default;
   if (!config || typeof config !== "object" || !Array.isArray(config.plugins)) {
-    throw new Error("config.js must default-export an object with a plugins array");
+    throw new Error(
+      "config.js must default-export an object with a plugins array",
+    );
   }
   const plugins = [];
   for (const configured of config.plugins) {
@@ -57,7 +85,9 @@ async function loadRegistry() {
   const models = new Map();
   for (const plugin of plugins) {
     for (const capability of plugin.capabilities ?? []) {
-      for (const key of ["name", "signature", "description", "returns", "errors"]) {
+      for (
+        const key of ["name", "signature", "description", "returns", "errors"]
+      ) {
         assertString(capability[key], `${plugin.name} capability ${key}`);
       }
       const [namespace] = capability.name.split(".");
@@ -66,7 +96,9 @@ async function loadRegistry() {
         reservedNamespaces.has(namespace) ||
         typeof capability.run !== "function"
       ) {
-        throw new Error(`${plugin.name} has an invalid capability registration`);
+        throw new Error(
+          `${plugin.name} has an invalid capability registration`,
+        );
       }
       if (capabilities.has(capability.name)) {
         throw new Error(`duplicate capability: ${capability.name}`);
@@ -75,7 +107,9 @@ async function loadRegistry() {
     }
     for (const provider of plugin.providers ?? []) {
       assertString(provider.name, `${plugin.name} provider name`);
-      if (typeof provider.generate !== "function" || providers.has(provider.name)) {
+      if (
+        typeof provider.generate !== "function" || providers.has(provider.name)
+      ) {
         throw new Error(`invalid or duplicate provider: ${provider.name}`);
       }
       providers.set(provider.name, provider);
@@ -103,7 +137,9 @@ async function loadRegistry() {
       defaultModel,
       defaultReasoning: config.reasoning ?? selected.defaultReasoning,
       defaultServiceTier: config.serviceTier ?? selected.defaultServiceTier,
-      capabilities: [...capabilities.values()].map(({ run: _, ...metadata }) => metadata),
+      capabilities: [...capabilities.values()].map(({ run: _, ...metadata }) =>
+        metadata
+      ),
       models: [...models.values()],
     },
   };
@@ -127,7 +163,8 @@ async function dispatch(method, params, signal, emit) {
   if (method === "capability.call") {
     const capability = registry.capabilities.get(params.name);
     if (!capability) throw new Error(`unknown capability: ${params.name}`);
-    const notify = (name, value) => write({ type: "notification", name, value });
+    const notify = (name, value) =>
+      write({ type: "notification", name, value });
     return await capability.run(params.arguments ?? {}, {
       signal,
       emit,
@@ -163,7 +200,9 @@ async function handle(message) {
     controllers.get(message.id)?.abort();
     return;
   }
-  if (message.type !== "request") throw new Error("invalid plugin host message");
+  if (message.type !== "request") {
+    throw new Error("invalid plugin host message");
+  }
   const controller = new AbortController();
   controllers.set(message.id, controller);
   try {

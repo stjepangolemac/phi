@@ -27,7 +27,7 @@ The handler context contains `signal`, `emit`, `cwd`, `phiHome`, `config`, and `
     name: "provider",
     async generate(request, context) {
       context.emit("model_delta", "...");
-      return { output, toolCalls, messages, usage };
+      return { output, turnComplete, toolCalls, messages, usage };
     },
   }],
   models: [{
@@ -41,13 +41,16 @@ The handler context contains `signal`, `emit`, `cwd`, `phiHome`, `config`, and `
 Provider output is normalized:
 
 - `output`: final text.
+- `turnComplete`: true only when the model emits an explicit final-answer message.
 - `toolCalls`: `{callId,name,arguments}` entries. The initial runtime accepts only `execute`.
 - `messages`: durable normalized assistant messages and opaque provider items needed on later requests.
 - `usage`: provider token counters when available.
 
-Provider stream event names are `model_delta`, `commentary_delta`, `reasoning_delta`, and `retry_status`. `retry_status` carries bounded retry progress for the activity indicator. Plugins cannot emit top-level tool lifecycle events; the only model-facing tool is `execute`.
+Provider stream event names are `model_delta`, `commentary_started`, `commentary_delta`, `reasoning_delta`, and `retry_status`. A commentary-only response does not end the turn; the runtime requests the next provider response. `retry_status` carries bounded retry progress for the activity indicator. Plugins cannot emit top-level tool lifecycle events; the only model-facing tool is `execute`.
 
 Phi itself emits `capability_started` and `capability_completed` around every isolate capability call. These drive the live TUI action list and do not require plugin instrumentation.
+
+`agent(prompt, { label?, output? })` is reserved by core and cannot be registered by a plugin. Providers that set `strictJsonSchemaCapable: true` receive `outputSchema` for child structured-output calls and must enforce that schema natively. Core then parses and validates the final JSON again. Children receive the configured plugin capabilities but not `agent()`, so recursive subagents are unavailable.
 
 The bundled OpenAI provider owns Responses request/stream conversion, ChatGPT credential refresh, opaque reasoning/provider-item preservation, retry policy, and `context_management: [{type:"compaction"}]`. It retries HTTP 5xx and connection failures four times with exponential jittered backoff. It separately retries replay-safe stream failures five times. `web.search` uses the same request path and retry policy.
 

@@ -25,8 +25,10 @@ One persistent `deno -A` process per Phi process loads all configured plugins. P
 3. Build compact instructions from all registered capability metadata and send normalized history to the selected provider.
 4. The provider streams frontend-neutral text deltas and may request the single `execute` tool. Provider and plugin events cannot introduce other top-level tools.
 5. Create a fresh isolate, expose the registry as globals, run the JavaScript async function body, and route its internal capability promises through Rust to Deno.
-6. Persist the provider items, execute call, and result, then continue until the provider returns no tool call.
+6. Persist the provider items, execute call, and result, then continue until the provider emits an explicit final-answer message. Commentary-only responses do not finish the turn. The model contract reserves final answers for completed objectives or concrete blockers and prohibits subprocess delegation to another agent harness.
 
 Cancellation terminates synchronous infinite V8 execution and propagates an `AbortSignal` to pending plugin calls. Host death fails every in-flight call. The runtime may restart the host once, rebuild the registry, and never replays an uncertain operation.
+
+The Rust dispatcher owns `agent()`. It bypasses plugin capability dispatch and runs a re-entrant child provider/execute loop with a new ephemeral ID, empty history, inherited model settings and working directory, and a registry cloned from the parent with `agent.run` removed. Child streaming and nested capability events stay out of the durable parent transcript; only the returned text or JSON becomes the parent execute result. Labels are observability metadata only.
 
 OpenAI server-managed compaction is provider behavior. Phi does not run a local context compactor.

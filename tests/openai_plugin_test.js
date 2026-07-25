@@ -1,5 +1,6 @@
 import {
   readSse,
+  responseAccumulator,
   retryResponsesRequest,
 } from "../plugins/openai/plugin.js";
 
@@ -83,6 +84,89 @@ Deno.test("readSse reports streaming errors", async () => {
     readSse(stream({ type: "error", message: "stream failed" }), () => {}),
     "stream failed",
   );
+});
+
+Deno.test("response phases separate commentary from turn completion", () => {
+  const emitted = [];
+  const accumulator = responseAccumulator((name, value) =>
+    emitted.push([name, value])
+  );
+  accumulator.accept({
+    type: "response.output_item.added",
+    item: { type: "message", id: "commentary", phase: "commentary" },
+  });
+  accumulator.accept({
+    type: "response.output_text.delta",
+    item_id: "commentary",
+    delta: "Still working.",
+  });
+  accumulator.accept({
+    type: "response.output_item.done",
+    item: {
+      type: "message",
+      id: "commentary",
+      phase: "commentary",
+      content: [{ type: "output_text", text: "Still working." }],
+    },
+  });
+  let result = accumulator.result();
+  if (result.turnComplete) throw new Error("commentary completed the turn");
+  if (result.output !== "") {
+    throw new Error(`unexpected final output: ${result.output}`);
+  }
+  if (
+    emitted[0][0] !== "commentary_started" ||
+    emitted[1][0] !== "commentary_delta"
+  ) {
+    throw new Error(`unexpected commentary events: ${JSON.stringify(emitted)}`);
+  }
+
+  accumulator.accept({
+    type: "response.output_item.added",
+    item: { type: "message", id: "final", phase: "final_answer" },
+  });
+  accumulator.accept({
+    type: "response.output_text.delta",
+    item_id: "final",
+    delta: "Done.",
+  });
+  accumulator.accept({
+    type: "response.output_item.done",
+    item: {
+      type: "message",
+      id: "final",
+      phase: "final_answer",
+      content: [{ type: "output_text", text: "Done." }],
+    },
+  });
+  result = accumulator.result();
+  if (!result.turnComplete) {
+    throw new Error("final answer did not complete the turn");
+  }
+  if (result.output !== "Done.") {
+    throw new Error(`unexpected final output: ${result.output}`);
+  }
+  if (emitted.at(-1)[0] !== "model_delta") {
+    throw new Error(
+      `unexpected final event: ${JSON.stringify(emitted.at(-1))}`,
+    );
+  }
+});
+
+Deno.test("response accumulator reports refusals", () => {
+  const accumulator = responseAccumulator();
+  accumulator.accept({
+    type: "response.output_item.done",
+    item: {
+      type: "message",
+      phase: "final_answer",
+      content: [{ type: "refusal", refusal: "cannot comply" }],
+    },
+  });
+  const result = accumulator.result();
+  if (result.refusal !== "cannot comply" || !result.turnComplete) {
+    throw new Error("unexpected refusal result: " + JSON.stringify(result));
+  }
 });
 
 function retryable(kind, replaySafe = true) {

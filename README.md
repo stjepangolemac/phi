@@ -125,6 +125,8 @@ The model-generated isolate is a different trust boundary: it has no module load
 
 The model-facing `execute({ code })` input is always JavaScript, never shell syntax. JavaScript can compose any registered capability and calls `process.exec({ command })` only when it needs a shell. Commands background after three seconds by default; pass `backgroundAfterMs: 0` to background immediately.
 
+The provider message phase controls turn completion. Commentary remains progress output and Phi continues the provider loop. Only an explicit final-answer message finishes the turn. The model contract reserves final answers for completed objectives or concrete blockers that require user input. It also prohibits delegating work by launching another agent harness through `process.exec`.
+
 ## Bundled capabilities
 
 - `files.read({ path, offset?, limit? })`: unrestricted UTF-8 file reading.
@@ -136,8 +138,11 @@ The model-facing `execute({ code })` input is always JavaScript, never shell syn
 - `process.kill({ jobId })`: terminate a running background command.
 - `web.search({ query })`: a separate OpenAI Responses request with hosted web search.
 - `phi.session()`: current session identifier, starting directory, model, reasoning effort, and service tier.
+- `agent(prompt, { label?, output? })`: run a fresh isolated child Phi agent with the current model, working directory, and configured capabilities. The child cannot call `agent()` recursively. It returns final text, or parsed schema-validated JSON when `output` is a strict JSON Schema. `label` is local tracing metadata and is never sent to the model.
 
-Background completion wakes the active session, allowing the agent to poll final output even after its previous turn finished. Jobs live only while Phi remains open. PTYs, process stdin, workflows, planning, skills, and multi-agent orchestration are intentionally absent.
+Child agents start with only their prompt: they do not inherit parent messages, provider items, or durable session history, and their commentary, reasoning, and tool activity do not enter the parent transcript. Parent cancellation aborts child provider, isolate, and plugin work. Structured output is rejected before execution when the selected provider does not support native strict schemas. Stable failures use `[agent.CODE]` prefixes: `provider_failure`, `cancelled`, `refusal`, `invalid_schema`, `invalid_json`, `schema_validation_failed`, `incomplete_response`, `unsupported_provider`, and `recursive_call`.
+
+Background completion wakes the active session, allowing the agent to poll final output even after its previous turn finished. Jobs live only while Phi remains open. PTYs, process stdin, workflows, planning, and conventional skills are intentionally absent; `agent()` is the sole core-owned child orchestration primitive.
 
 ## OpenAI
 
