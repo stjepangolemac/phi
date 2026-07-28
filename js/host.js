@@ -1,4 +1,6 @@
 const PROTOCOL_VERSION = 1;
+const MAX_PLUGIN_INSTRUCTIONS_BYTES = 32 * 1024;
+const MAX_TOTAL_INSTRUCTIONS_BYTES = 64 * 1024;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const configPath = Deno.args[0];
@@ -83,7 +85,25 @@ async function loadRegistry() {
   const capabilities = new Map();
   const providers = new Map();
   const models = new Map();
+  const instructions = [];
+  let instructionBytes = 0;
   for (const plugin of plugins) {
+    if (plugin.instructions !== undefined) {
+      assertString(plugin.instructions, `${plugin.name} instructions`);
+      const bytes = encoder.encode(plugin.instructions).byteLength;
+      if (bytes > MAX_PLUGIN_INSTRUCTIONS_BYTES) {
+        throw new Error(
+          `${plugin.name} instructions exceed ${MAX_PLUGIN_INSTRUCTIONS_BYTES} bytes`,
+        );
+      }
+      instructionBytes += bytes;
+      if (instructionBytes > MAX_TOTAL_INSTRUCTIONS_BYTES) {
+        throw new Error(
+          `combined plugin instructions exceed ${MAX_TOTAL_INSTRUCTIONS_BYTES} bytes`,
+        );
+      }
+      instructions.push(plugin.instructions);
+    }
     for (const capability of plugin.capabilities ?? []) {
       for (
         const key of ["name", "signature", "description", "returns", "errors"]
@@ -137,6 +157,7 @@ async function loadRegistry() {
       defaultModel,
       defaultReasoning: config.reasoning ?? selected.defaultReasoning,
       defaultServiceTier: config.serviceTier ?? selected.defaultServiceTier,
+      instructions,
       capabilities: [...capabilities.values()].map(({ run: _, ...metadata }) =>
         metadata
       ),

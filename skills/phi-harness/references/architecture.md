@@ -21,7 +21,7 @@ One persistent `deno -A` process per Phi process loads all configured plugins. P
 ## Turn lifecycle
 
 1. Materialize the versioned JS host, official plugins, and import map under `$PHI_HOME/builtins/<version>`.
-2. Load current `config.js`, perform protocol version handshake, validate plugins, reject capability/model collisions, and publish the registry.
+2. Load current `config.js`, perform protocol version handshake, validate plugins and bounded prompt instructions, reject capability/model collisions, and publish the registry.
 3. Build compact instructions from all registered capability metadata and send normalized history to the selected provider.
 4. The provider streams frontend-neutral text deltas and may request the single `execute` tool. Provider and plugin events cannot introduce other top-level tools.
 5. Create a fresh isolate, expose the registry as globals, run the JavaScript async function body, and route its internal capability promises through Rust to Deno.

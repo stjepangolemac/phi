@@ -216,7 +216,7 @@ struct ProviderToolCall {
     arguments: String,
 }
 
-const DEFAULT_CONFIG: &str = r#"import openai from "phi:openai";
+const PREVIOUS_DEFAULT_CONFIG: &str = r#"import openai from "phi:openai";
 import files from "phi:files";
 import search from "phi:search";
 import patch from "phi:patch";
@@ -227,6 +227,21 @@ export default {
   reasoning: "low",
   serviceTier: "default",
   plugins: [openai(), files(), search(), patch(), process()],
+};
+"#;
+
+const DEFAULT_CONFIG: &str = r#"import openai from "phi:openai";
+import files from "phi:files";
+import search from "phi:search";
+import patch from "phi:patch";
+import process from "phi:process";
+import skills from "phi:skills";
+
+export default {
+  model: "gpt-5.6-luna",
+  reasoning: "low",
+  serviceTier: "default",
+  plugins: [openai(), files(), search(), patch(), process(), skills()],
 };
 "#;
 
@@ -254,6 +269,7 @@ pub fn initialize_at(home: &phi_core::home::PhiHome) -> Result<()> {
         ("phi:search", builtins.join("plugins/search/plugin.js")),
         ("phi:patch", builtins.join("plugins/patch/plugin.js")),
         ("phi:process", builtins.join("plugins/process/plugin.js")),
+        ("phi:skills", builtins.join("plugins/skills/plugin.js")),
     ]
     .into_iter()
     .map(|(name, path)| {
@@ -265,8 +281,15 @@ pub fn initialize_at(home: &phi_core::home::PhiHome) -> Result<()> {
         &home.import_map(),
         serde_json::to_string_pretty(&json!({ "imports": imports }))?.as_bytes(),
     )?;
-    if !home.config().exists() {
-        write_if_changed(&home.config(), DEFAULT_CONFIG.as_bytes())?;
+    match fs::read_to_string(home.config()) {
+        Ok(config) if config == PREVIOUS_DEFAULT_CONFIG => {
+            write_if_changed(&home.config(), DEFAULT_CONFIG.as_bytes())?;
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            write_if_changed(&home.config(), DEFAULT_CONFIG.as_bytes())?;
+        }
+        Err(error) => return Err(error).context("read Phi config for migration"),
     }
     Ok(())
 }
@@ -1318,15 +1341,18 @@ async fn execute_child_javascript(
     code: String,
     cancellation: CancellationToken,
 ) -> Result<Value> {
-    let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
-        runtime.block_on(phi_js::execute(
-            host,
-            &capabilities,
-            core_values,
-            &code,
-            &cancellation,
-        ))
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("build child JavaScript runtime")?
+            .block_on(phi_js::execute(
+                host,
+                &capabilities,
+                core_values,
+                &code,
+                &cancellation,
+            ))
     })
     .await
     .context("child JavaScript worker stopped")?
@@ -1586,6 +1612,7 @@ fn resolve_session(options: &RunOptions) -> Result<(phi_core::session::Session, 
         default_model: "gpt-5.6-luna".into(),
         default_reasoning: "low".into(),
         default_service_tier: "default".into(),
+        instructions: Vec::new(),
         capabilities: Vec::new(),
         models: Vec::new(),
     };
@@ -1692,6 +1719,14 @@ fn system_prompt(registry: &Registry) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n");
+    let plugin_instructions = if registry.instructions.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\nPlugin instructions:\n{}",
+            registry.instructions.join("\n\n")
+        )
+    };
     format!(
         "You are Phi, a code-mode agent. Your only tool is `execute({{code}})`. \
 `code` must contain JavaScript statements forming an async function body, never shell syntax. \
@@ -1703,7 +1738,7 @@ Use the frozen global APIs below for every external action. For example, call \
 `await process.exec({{command: \"...\"}})` when JavaScript needs to run a shell command. \
 Imports and ambient runtime APIs are unavailable. Use Promise.all for independent calls. \
 Keep raw intermediate data inside the script and return only compact JSON-compatible results.\n\n\
-Available APIs:\n{capabilities}"
+Available APIs:\n{capabilities}{plugin_instructions}"
     )
 }
 
@@ -2096,6 +2131,7 @@ export default {
   serviceTier: "default",
   plugins: [{
     name: "test",
+    instructions: "Child fixture instructions.",
     capabilities: [{
       name: "fixture.read",
       signature: "fixture.read()",
@@ -2115,6 +2151,13 @@ export default {
         }
         if (prompt === "structured") {
           return { output: '{"answer":"ok"}', turnComplete: true, messages: [] };
+        }
+        if (prompt === "inspect-instructions") {
+          return {
+            output: String(params.instructions.includes("Child fixture instructions.")),
+            turnComplete: true,
+            messages: [],
+          };
         }
         if (prompt === "bad-json") {
           return { output: 'not json', turnComplete: true, messages: [] };
@@ -2248,7 +2291,24 @@ export default {
         assert_eq!(structured, json!({ "answer": "ok" }));
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test]
+    async fn child_agents_inherit_plugin_instructions() {
+        let cwd = tempfile::tempdir().unwrap();
+        let (_state, host, registry) = child_test_host(cwd.path()).await;
+        assert_eq!(registry.instructions, vec!["Child fixture instructions."]);
+        let result = run_test_child(
+            Arc::clone(&host),
+            registry,
+            cwd.path(),
+            "inspect-instructions",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, json!("true"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn concurrent_child_agents_can_execute_javascript() {
         let cwd = tempfile::tempdir().unwrap();
         let (_state, host, registry) = child_test_host(cwd.path()).await;
@@ -2375,6 +2435,7 @@ export default {
             default_model: "model".into(),
             default_reasoning: "low".into(),
             default_service_tier: "default".into(),
+            instructions: vec!["Use the test instructions.".into()],
             capabilities: vec![phi_js::CapabilitySpec {
                 name: "example.lookup".into(),
                 signature: "example.lookup({ id })".into(),
@@ -2397,9 +2458,56 @@ export default {
             "Keep working until",
             "progress as commentary",
             "Do not launch another agent harness",
+            "Use the test instructions.",
         ] {
             assert!(prompt.contains(expected), "missing {expected}");
         }
+    }
+
+    #[test]
+    fn initialization_enables_skills_without_overwriting_custom_configs() {
+        let fresh = tempfile::tempdir().unwrap();
+        let fresh_home = phi_core::home::PhiHome {
+            root: fresh.path().to_owned(),
+        };
+        initialize_at(&fresh_home).unwrap();
+        assert_eq!(
+            fs::read_to_string(fresh_home.config()).unwrap(),
+            DEFAULT_CONFIG
+        );
+        let imports: Value =
+            serde_json::from_str(&fs::read_to_string(fresh_home.import_map()).unwrap()).unwrap();
+        assert!(
+            imports["imports"]["phi:skills"]
+                .as_str()
+                .unwrap()
+                .ends_with("/plugins/skills/plugin.js")
+        );
+
+        let previous = tempfile::tempdir().unwrap();
+        let previous_home = phi_core::home::PhiHome {
+            root: previous.path().to_owned(),
+        };
+        fs::create_dir_all(&previous_home.root).unwrap();
+        fs::write(previous_home.config(), PREVIOUS_DEFAULT_CONFIG).unwrap();
+        initialize_at(&previous_home).unwrap();
+        assert_eq!(
+            fs::read_to_string(previous_home.config()).unwrap(),
+            DEFAULT_CONFIG
+        );
+
+        let customized = tempfile::tempdir().unwrap();
+        let customized_home = phi_core::home::PhiHome {
+            root: customized.path().to_owned(),
+        };
+        fs::create_dir_all(&customized_home.root).unwrap();
+        let custom = "export default { plugins: [] };\n";
+        fs::write(customized_home.config(), custom).unwrap();
+        initialize_at(&customized_home).unwrap();
+        assert_eq!(
+            fs::read_to_string(customized_home.config()).unwrap(),
+            custom
+        );
     }
 
     #[test]
@@ -2620,6 +2728,7 @@ export default {
             default_model: "default".into(),
             default_reasoning: "low".into(),
             default_service_tier: "default".into(),
+            instructions: Vec::new(),
             capabilities: Vec::new(),
             models: vec![phi_js::ModelSpec {
                 id: "selected".into(),

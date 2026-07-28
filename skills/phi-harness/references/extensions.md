@@ -1,6 +1,6 @@
 # Extensions
 
-Phi plugins are ordinary trusted JavaScript modules. A module default-exports a factory whose configured result may register capabilities, providers, and models.
+Phi plugins are ordinary trusted JavaScript modules. A module default-exports a factory whose configured result may register capabilities, providers, models, and an optional bounded `instructions` string. Instructions are transported in deterministic plugin order and appended to the generated system prompt; the per-plugin limit is 32 KiB and the combined limit is 64 KiB.
 
 ## Capability
 

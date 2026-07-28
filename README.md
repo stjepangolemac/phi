@@ -44,6 +44,7 @@ The default starting directory is the process current directory. It is used for 
 ~/.phi/
   config.js
   preferences.json
+  skills/<skill-name>/SKILL.md
   deno.lock
   builtins/<phi-version>/
     host.js
@@ -63,16 +64,19 @@ import files from "phi:files";
 import search from "phi:search";
 import patch from "phi:patch";
 import process from "phi:process";
+import skills from "phi:skills";
 
 export default {
   model: "gpt-5.6-luna",
   reasoning: "low",
   serviceTier: "default",
-  plugins: [openai(), files(), search(), patch(), process()],
+  plugins: [openai(), files(), search(), patch(), process(), skills()],
 };
 ```
 
 Configuration may use normal local, JSR, npm, or HTTPS Deno imports. Deno owns dependency fetching and caching; `$PHI_HOME/deno.lock` is its lockfile. There is no Phi plugin installer, plugin lock, update command, source-precedence system, or workspace override.
+
+On upgrade, Phi migrates only the byte-for-byte unmodified previous default configuration to enable the bundled skills plugin. Customized existing configurations are never rewritten; opt in by importing `skills` from `phi:skills` and adding `skills()` to the `plugins` array.
 
 `preferences.json` stores the last model, reasoning effort, and service tier selected with `/model`, `/reasoning`, or `/service-tier`. These selections override the `config.js` defaults for new sessions. Phi ignores invalid or unavailable saved selections and uses the active model defaults.
 
@@ -86,6 +90,7 @@ A plugin module default-exports a factory. The configured factory result is decl
 export default function example() {
   return {
     name: "example",
+    instructions: "Optional bounded text appended to the generated system prompt.",
     capabilities: [{
       name: "example.lookup",
       signature: "example.lookup({ id })",
@@ -142,7 +147,15 @@ The provider message phase controls turn completion. Commentary remains progress
 
 Child agents start with only their prompt: they do not inherit parent messages, provider items, or durable session history, and their commentary, reasoning, and tool activity do not enter the parent transcript. Parent cancellation aborts child provider, isolate, and plugin work. Structured output is rejected before execution when the selected provider does not support native strict schemas. Stable failures use `[agent.CODE]` prefixes: `provider_failure`, `cancelled`, `refusal`, `invalid_schema`, `invalid_json`, `schema_validation_failed`, `incomplete_response`, `unsupported_provider`, and `recursive_call`.
 
-Background completion wakes the active session, allowing the agent to poll final output even after its previous turn finished. Jobs live only while Phi remains open. PTYs, process stdin, workflows, planning, and conventional skills are intentionally absent; `agent()` is the sole core-owned child orchestration primitive.
+Background completion wakes the active session, allowing the agent to poll final output even after its previous turn finished. Jobs live only while Phi remains open. PTYs, process stdin, workflows, and planning are intentionally absent; `agent()` is the sole core-owned child orchestration primitive.
+
+## Skills
+
+The bundled discovery-only skills plugin adds no capability or provider-visible tool. It contributes a compact catalog to the generated system prompt; the agent reads a selected `SKILL.md` with the existing `files.read` capability and uses ordinary capabilities for referenced files or scripts.
+
+Global discovery is intentionally Phi-specific: `$PHI_HOME/skills/**/SKILL.md`. Project discovery starts at the Git or worktree root (or Phi's starting directory outside Git) and checks `.phi/skills`, `.agents/skills`, `.codex/skills`, and `.claude/skills`. Project definitions override global definitions with the same normalized name. Canonical real paths deduplicate skills symlinked into several harness directories; project symlinks may target only paths inside the project, and global symlinks stay inside the canonical global skills root. Shadowed or rejected definitions are logged with bounded warnings. Malformed skills are skipped without preventing startup.
+
+Each skill needs supported scalar frontmatter with non-empty `name` and `description` fields; unsupported YAML structures are rejected. Discovery is bounded to 4,096 entries, 512 candidates, and a 16 KiB metadata prefix per skill. Skill bodies and supporting files are loaded only when relevant. Global skills are trusted user instructions and project skills are trusted repository instructions. Referenced scripts have no special execution path or privilege; they run through capabilities such as `process.exec`. The catalog is limited to 128 entries and 32 KiB.
 
 ## OpenAI
 

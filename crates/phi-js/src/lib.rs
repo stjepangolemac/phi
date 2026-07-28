@@ -62,6 +62,8 @@ pub struct Registry {
     pub default_model: String,
     pub default_reasoning: String,
     pub default_service_tier: String,
+    #[serde(default)]
+    pub instructions: Vec<String>,
     pub capabilities: Vec<CapabilitySpec>,
     pub models: Vec<ModelSpec>,
 }
@@ -182,6 +184,7 @@ impl PluginHost {
                 default_model: String::new(),
                 default_reasoning: String::new(),
                 default_service_tier: String::new(),
+                instructions: Vec::new(),
                 capabilities: Vec::new(),
                 models: Vec::new(),
             },

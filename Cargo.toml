@@ -25,7 +25,7 @@ ratatui = "0.30"
 futures-util = "0.3"
 include_dir = "0.7"
 tempfile = "3"
-tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = "0.7"
 unicode-width = "0.2"
 uuid = { version = "1", features = ["v4"] }

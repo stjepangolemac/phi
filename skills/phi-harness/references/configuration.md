@@ -4,6 +4,10 @@ Run `phi --json status` to see the active home, starting directory, and configur
 
 `PHI_HOME` defaults to `~/.phi`. Phi uses `$PHI_HOME/config.js` unless `--config PATH` is explicit. There is no workspace configuration or precedence chain.
 
+The bundled skills plugin discovers global skills only from `$PHI_HOME/skills/**/SKILL.md`. Project skills are discovered from `.phi/skills`, `.agents/skills`, `.codex/skills`, and `.claude/skills` at the Git/worktree root, with project Phi definitions taking precedence and canonical paths deduplicating symlinks. Project symlink targets must remain inside the canonical project root; global targets remain inside the canonical global skills root. Traversal, candidate count, metadata reads, warnings, catalog entries, and catalog bytes are bounded.
+
+Initialization migrates only the byte-for-byte unmodified previous default config to add `phi:skills`. Customized existing configs are preserved and must explicitly import `skills` from `phi:skills` and include `skills()` in their plugin array.
+
 ```text
 $PHI_HOME/
   config.js
