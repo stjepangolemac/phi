@@ -1120,4 +1120,80 @@ return results.map(result => result.status);
                 .any(|capability| capability.name == "process.exec")
         );
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reload_refreshes_skill_plugin_instructions() {
+        let cwd = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        std::fs::create_dir(cwd.path().join(".git")).unwrap();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let import_map = state.path().join("import_map.json");
+        std::fs::write(&import_map, r#"{"imports":{}}"#).unwrap();
+        let openai = serde_json::to_string(&format!(
+            "file://{}",
+            root.join("plugins/openai/plugin.js").display()
+        ))
+        .unwrap();
+        let skills = serde_json::to_string(&format!(
+            "file://{}",
+            root.join("plugins/skills/plugin.js").display()
+        ))
+        .unwrap();
+        let config = state.path().join("config.js");
+        std::fs::write(
+            &config,
+            format!(
+                "import openai from {openai}; import skills from {skills}; \
+                 export default {{plugins:[openai(), skills()]}};"
+            ),
+        )
+        .unwrap();
+        let skill = state.path().join("skills/live");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: live\ndescription: first version\n---\n",
+        )
+        .unwrap();
+        let host = PluginHost::start(
+            &root.join("js/host.js"),
+            &config,
+            cwd.path(),
+            state.path(),
+            &import_map,
+            &state.path().join("deno.lock"),
+        )
+        .await
+        .unwrap();
+        assert!(
+            host.registry()
+                .instructions
+                .join("\n")
+                .contains("first version")
+        );
+
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: live\ndescription: second version\n---\n",
+        )
+        .unwrap();
+        let registry: Registry = serde_json::from_value(
+            host.request("reload", serde_json::json!({}), &CancellationToken::new())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let instructions = registry.instructions.join("\n");
+        assert!(instructions.contains("second version"));
+        assert!(!instructions.contains("first version"));
+
+        std::fs::remove_dir_all(skill).unwrap();
+        let registry: Registry = serde_json::from_value(
+            host.request("reload", serde_json::json!({}), &CancellationToken::new())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(registry.instructions.join("\n").contains("None discovered"));
+    }
 }

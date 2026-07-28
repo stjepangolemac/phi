@@ -4,7 +4,9 @@ Run `phi --json status` to see the active home, starting directory, and configur
 
 `PHI_HOME` defaults to `~/.phi`. Phi uses `$PHI_HOME/config.js` unless `--config PATH` is explicit. There is no workspace configuration or precedence chain.
 
-The bundled skills plugin discovers global skills only from `$PHI_HOME/skills/**/SKILL.md`. Project skills are discovered from `.phi/skills`, `.agents/skills`, `.codex/skills`, and `.claude/skills` at the Git/worktree root, with project Phi definitions taking precedence and canonical paths deduplicating symlinks. Project symlink targets must remain inside the canonical project root; global targets remain inside the canonical global skills root. Traversal, candidate count, metadata reads, warnings, catalog entries, and catalog bytes are bounded.
+The bundled skills plugin discovers direct children at `$PHI_HOME/skills/<name>/SKILL.md` and at `.phi/skills`, `.agents/skills`, `.codex/skills`, and `.claude/skills` under the Git/worktree root. It does not recursively discover nested skill directories. Project precedence follows that listed order before global skills, and canonical paths deduplicate aliases. Project symlink targets must remain inside the canonical project root; global targets remain inside the canonical global skills root. Root entries, candidate count, metadata reads, warnings, catalog entries, and catalog bytes are bounded.
+
+Required frontmatter is a supported top-level scalar `name` and `description`. Names use 1–64 lowercase ASCII letters, digits, and hyphens, without edge or consecutive hyphens, and match the skill directory. Unknown scalar fields and unsupported optional metadata are ignored when required fields remain unambiguous. Optional `license`, `compatibility`, `metadata`, and `allowed-tools` fields have no runtime semantics; Phi does not enforce `allowed-tools`. Invalid skills warn and are skipped without failing configuration. The generated catalog always identifies the resolved roots and contains metadata and `SKILL.md` paths only.
 
 Initialization migrates only the byte-for-byte unmodified previous default config to add `phi:skills`. Customized existing configs are preserved and must explicitly import `skills` from `phi:skills` and include `skills()` in their plugin array.
 
@@ -35,5 +37,7 @@ Use standard Deno local, JSR, npm, or HTTPS imports. Deno owns its cache and `$P
 All plugins load into one trusted `deno -A` host. They may use filesystem, environment, network, subprocess, and Deno APIs without restrictions. Core does not manage secrets. A plugin may document credential files in `$PHI_HOME`; the OpenAI plugin intentionally reads only `~/.codex/auth.json`.
 
 Every new turn, including a resumed session, reloads the current configuration. Sessions retain normalized conversation/provider state, not configuration or plugin snapshots. `/reload` announces that current config will be used on the next turn. A failed host reload fails the turn rather than silently using an older composition.
+
+Skill discovery follows that same lifecycle. Later turns and resumed sessions can observe skill additions, edits, removals, and configuration changes; Phi does not store immutable skill-catalog snapshots in sessions.
 
 There are no initial source, CPU, wall-time, memory, stack, output, call-count, or concurrency limits. This is intentional and must remain clearly documented if configuration grows limit settings later.

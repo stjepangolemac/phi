@@ -6,7 +6,8 @@ const PROJECT_SOURCES = [
 ];
 const MAX_SKILLS = 128;
 const MAX_CATALOG_BYTES = 32 * 1024;
-const MAX_TRAVERSAL_ENTRIES = 4096;
+const MAX_CATALOG_PATH_BYTES = 2 * 1024;
+const MAX_DIRECTORY_ENTRIES = 4096;
 const MAX_CANDIDATES = 512;
 const MAX_FRONTMATTER_BYTES = 16 * 1024;
 const MAX_WARNINGS = 20;
@@ -86,113 +87,95 @@ export async function findProjectRoot(cwd) {
 }
 
 async function skillFiles(root, boundary, reporter) {
-  if (!(await exists(root))) return [];
+  try {
+    if (!(await exists(root))) return [];
+  } catch (error) {
+    reporter.warn(`cannot inspect skill root ${root}: ${error.message}`);
+    return [];
+  }
   let canonicalBoundary;
+  let canonicalRoot;
   try {
     canonicalBoundary = portable(await Deno.realPath(boundary));
+    canonicalRoot = portable(await Deno.realPath(root));
   } catch (error) {
+    reporter.warn(`cannot resolve skill root ${root}: ${error.message}`);
+    return [];
+  }
+  if (!within(canonicalRoot, canonicalBoundary)) {
     reporter.warn(
-      `cannot resolve skill boundary ${boundary}: ${error.message}`,
+      `skill root escapes its discovery boundary: ${root} -> ${canonicalRoot}`,
     );
     return [];
   }
-  const pending = [root];
-  const visitedDirectories = new Set();
-  const files = new Set();
-  let inspected = 0;
-  while (pending.length > 0 && inspected < MAX_TRAVERSAL_ENTRIES) {
-    const candidate = pending.shift();
-    let canonical;
+  const entries = [];
+  try {
+    for await (const entry of Deno.readDir(canonicalRoot)) {
+      entries.push(entry);
+      if (entries.length > MAX_DIRECTORY_ENTRIES) {
+        reporter.warn(
+          `skill root exceeds its ${MAX_DIRECTORY_ENTRIES}-entry limit and was skipped: ${canonicalRoot}`,
+        );
+        return [];
+      }
+    }
+  } catch (error) {
+    reporter.warn(`cannot read skill root ${canonicalRoot}: ${error.message}`);
+    return [];
+  }
+  entries.sort((a, b) => compare(a.name, b.name));
+  const files = [];
+  for (const entry of entries) {
+    const logicalDirectory = join(canonicalRoot, entry.name);
+    let directory;
     try {
-      canonical = portable(await Deno.realPath(candidate));
+      directory = portable(await Deno.realPath(logicalDirectory));
     } catch (error) {
-      reporter.warn(`cannot resolve skill path ${candidate}: ${error.message}`);
+      reporter.warn(
+        `cannot resolve skill directory ${logicalDirectory}: ${error.message}`,
+      );
       continue;
     }
-    if (!within(canonical, canonicalBoundary)) {
+    if (!within(directory, canonicalBoundary)) {
       reporter.warn(
-        `skill path escapes its discovery boundary: ${candidate} -> ${canonical}`,
+        `skill directory escapes its discovery boundary: ${logicalDirectory} -> ${directory}`,
       );
       continue;
     }
     let stat;
     try {
-      stat = await Deno.stat(canonical);
+      stat = await Deno.stat(directory);
     } catch (error) {
-      reporter.warn(`cannot inspect skill path ${canonical}: ${error.message}`);
+      reporter.warn(
+        `cannot inspect skill directory ${directory}: ${error.message}`,
+      );
       continue;
     }
-    if (!stat.isDirectory || visitedDirectories.has(canonical)) continue;
-    visitedDirectories.add(canonical);
-    const entries = [];
-    const remaining = MAX_TRAVERSAL_ENTRIES - inspected;
-    let oversized = false;
+    if (!stat.isDirectory) continue;
+    const skillFile = join(directory, "SKILL.md");
+    let path;
     try {
-      for (const entry of Deno.readDirSync(canonical)) {
-        entries.push(entry);
-        if (entries.length > remaining) {
-          oversized = true;
-          break;
-        }
-      }
+      path = portable(await Deno.realPath(skillFile));
+      const fileStat = await Deno.stat(path);
+      if (!fileStat.isFile) continue;
     } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) {
+        reporter.warn(
+          `cannot inspect skill file ${skillFile}: ${error.message}`,
+        );
+      }
+      continue;
+    }
+    if (!within(path, canonicalBoundary)) {
       reporter.warn(
-        `cannot read skill directory ${canonical}: ${error.message}`,
+        `skill file escapes its discovery boundary: ${skillFile} -> ${path}`,
       );
       continue;
     }
-    if (oversized) {
-      reporter.warn(
-        `skill directory exceeds the remaining traversal budget and was skipped: ${canonical}`,
-      );
-      inspected = MAX_TRAVERSAL_ENTRIES;
-      break;
-    }
-    entries.sort((a, b) => compare(a.name, b.name));
-    for (const entry of entries) {
-      inspected += 1;
-      const path = join(canonical, entry.name);
-      let resolved;
-      try {
-        resolved = portable(await Deno.realPath(path));
-      } catch (error) {
-        reporter.warn(`cannot resolve skill entry ${path}: ${error.message}`);
-        continue;
-      }
-      if (!within(resolved, canonicalBoundary)) {
-        reporter.warn(
-          `skill entry escapes its discovery boundary: ${path} -> ${resolved}`,
-        );
-        continue;
-      }
-      let entryStat;
-      try {
-        entryStat = await Deno.stat(resolved);
-      } catch (error) {
-        reporter.warn(
-          `cannot inspect skill entry ${resolved}: ${error.message}`,
-        );
-        continue;
-      }
-      if (entryStat.isDirectory) pending.push(resolved);
-      else if (entryStat.isFile && entry.name === "SKILL.md") {
-        files.add(resolved);
-      }
-      if (files.size >= MAX_CANDIDATES) break;
-    }
-    if (files.size >= MAX_CANDIDATES) break;
+    files.push({ path, directoryName: entry.name });
+    if (files.length >= MAX_CANDIDATES) break;
   }
-  if (inspected >= MAX_TRAVERSAL_ENTRIES) {
-    reporter.warn(
-      `skill traversal reached its ${MAX_TRAVERSAL_ENTRIES}-entry limit at ${root}`,
-    );
-  }
-  if (files.size >= MAX_CANDIDATES) {
-    reporter.warn(
-      `skill discovery reached its ${MAX_CANDIDATES}-candidate limit at ${root}`,
-    );
-  }
-  return [...files].sort(compare);
+  return files;
 }
 
 function withoutComment(value) {
@@ -268,34 +251,62 @@ function scalar(value) {
   return trimmed;
 }
 
-export function parseSkillMetadata(content) {
+function parseSkillMetadataResult(content, truncated = false) {
   let normalized = content.replaceAll("\r\n", "\n");
   if (normalized.startsWith("\uFEFF")) normalized = normalized.slice(1);
   const lines = normalized.split("\n");
-  if (lines[0] !== "---") return undefined;
+  if (lines[0] !== "---") {
+    return { error: "missing opening frontmatter delimiter" };
+  }
   const end = lines.findIndex((line, index) => index > 0 && line === "---");
-  if (end < 0) return undefined;
+  if (end < 0) {
+    return {
+      error: truncated
+        ? `frontmatter exceeds ${MAX_FRONTMATTER_BYTES} bytes`
+        : "missing closing frontmatter delimiter",
+    };
+  }
   const metadata = new Map();
-  const seen = new Set();
+  const seenRequired = new Set();
   for (const line of lines.slice(1, end)) {
-    if (!line || line.startsWith("#")) continue;
-    if (/^\s/.test(line)) return undefined;
+    if (!line || line.startsWith("#") || /^\s/.test(line)) continue;
     const match = /^([A-Za-z][A-Za-z0-9_-]*):\s*(.*)$/.exec(line);
-    if (!match || seen.has(match[1])) return undefined;
-    seen.add(match[1]);
+    if (!match || !["name", "description"].includes(match[1])) continue;
+    if (seenRequired.has(match[1])) {
+      return { error: `duplicate required field ${match[1]}` };
+    }
+    seenRequired.add(match[1]);
     const value = scalar(match[2]);
-    if (value === undefined) return undefined;
-    if (["name", "description"].includes(match[1])) {
-      metadata.set(match[1], value);
+    if (value === undefined) {
+      return { error: `required field ${match[1]} is not a supported scalar` };
+    }
+    metadata.set(match[1], value);
+  }
+  for (const field of ["name", "description"]) {
+    if (!metadata.has(field)) {
+      return { error: `missing required field ${field}` };
     }
   }
-  const name = metadata.get("name")?.trim() ?? "";
+  const name = metadata.get("name") ?? "";
   const description =
     metadata.get("description")?.replace(/\s+/g, " ").trim() ?? "";
-  if (!name || name.length > 128 || !description || description.length > 1024) {
-    return undefined;
+  if (
+    !/^[a-z0-9-]{1,64}$/.test(name) ||
+    name.startsWith("-") ||
+    name.endsWith("-") ||
+    name.includes("--")
+  ) {
+    return { error: `invalid skill name ${name || "<empty>"}` };
   }
-  return { name, description: description.slice(0, 300) };
+  if (!description) return { error: "description is empty" };
+  if ([...description].length > 1024) {
+    return { error: "description exceeds 1024 characters" };
+  }
+  return { metadata: { name, description } };
+}
+
+export function parseSkillMetadata(content) {
+  return parseSkillMetadataResult(content).metadata;
 }
 
 async function readFrontmatter(path, reporter) {
@@ -310,7 +321,33 @@ async function readFrontmatter(path, reporter) {
       offset += count;
     }
     const bounded = bytes.subarray(0, Math.min(offset, MAX_FRONTMATTER_BYTES));
-    return new TextDecoder().decode(bounded);
+    let closingEnd;
+    let line = 0;
+    let lineStart = 0;
+    for (let index = 0; index <= bounded.length; index += 1) {
+      if (index < bounded.length && bounded[index] !== 0x0a) continue;
+      let lineEnd = index;
+      if (lineEnd > lineStart && bounded[lineEnd - 1] === 0x0d) lineEnd -= 1;
+      if (
+        line > 0 && lineEnd - lineStart === 3 &&
+        bounded[lineStart] === 0x2d && bounded[lineStart + 1] === 0x2d &&
+        bounded[lineStart + 2] === 0x2d
+      ) {
+        closingEnd = index < bounded.length ? index + 1 : index;
+        break;
+      }
+      line += 1;
+      lineStart = index + 1;
+    }
+    const metadataBytes = closingEnd === undefined
+      ? bounded
+      : bounded.subarray(0, closingEnd);
+    const truncated = offset > MAX_FRONTMATTER_BYTES &&
+      closingEnd === undefined;
+    return {
+      content: new TextDecoder("utf-8", { fatal: true }).decode(metadataBytes),
+      truncated,
+    };
   } catch (error) {
     reporter.warn(`cannot read skill metadata ${path}: ${error.message}`);
     return undefined;
@@ -341,18 +378,15 @@ export async function discoverSkills({ cwd, phiHome }) {
   });
 
   const reporter = warnings();
-  const byPath = new Map();
+  const exposures = [];
   for (const source of sources) {
     for (
-      const path of await skillFiles(source.root, source.boundary, reporter)
+      const file of await skillFiles(source.root, source.boundary, reporter)
     ) {
-      const existing = byPath.get(path);
-      if (!existing || source.priority < existing.priority) {
-        byPath.set(path, { ...source, path });
-      }
-      if (byPath.size >= MAX_CANDIDATES) break;
+      exposures.push({ ...source, ...file });
+      if (exposures.length >= MAX_CANDIDATES) break;
     }
-    if (byPath.size >= MAX_CANDIDATES) {
+    if (exposures.length >= MAX_CANDIDATES) {
       reporter.warn(
         `skill discovery reached its total ${MAX_CANDIDATES}-candidate limit`,
       );
@@ -361,13 +395,21 @@ export async function discoverSkills({ cwd, phiHome }) {
   }
 
   const candidates = [];
-  for (const candidate of byPath.values()) {
-    const content = await readFrontmatter(candidate.path, reporter);
-    if (content === undefined) continue;
-    const metadata = parseSkillMetadata(content);
-    if (!metadata) {
+  for (const candidate of exposures) {
+    const frontmatter = await readFrontmatter(candidate.path, reporter);
+    if (frontmatter === undefined) continue;
+    const parsed = parseSkillMetadataResult(
+      frontmatter.content,
+      frontmatter.truncated,
+    );
+    if (!parsed.metadata) {
+      reporter.warn(`skipping skill ${candidate.path}: ${parsed.error}`);
+      continue;
+    }
+    const metadata = parsed.metadata;
+    if (metadata.name !== candidate.directoryName) {
       reporter.warn(
-        `skipping malformed or oversized skill metadata ${candidate.path}`,
+        `skipping skill whose name ${metadata.name} does not match directory ${candidate.directoryName}: ${candidate.path}`,
       );
       continue;
     }
@@ -379,8 +421,20 @@ export async function discoverSkills({ cwd, phiHome }) {
   }
   candidates.sort((a, b) => a.priority - b.priority || compare(a.path, b.path));
 
-  const selected = new Map();
+  const byPath = new Map();
   for (const skill of candidates) {
+    const winner = byPath.get(skill.path);
+    if (winner) {
+      reporter.warn(
+        `duplicate skill path ${skill.path}; using ${winner.directory}/${winner.directoryName}`,
+      );
+    } else {
+      byPath.set(skill.path, skill);
+    }
+  }
+
+  const selected = new Map();
+  for (const skill of byPath.values()) {
     const winner = selected.get(skill.key);
     if (winner) {
       reporter.warn(
@@ -396,17 +450,41 @@ export async function discoverSkills({ cwd, phiHome }) {
   );
 }
 
-export function renderCatalog(skills) {
-  if (skills.length === 0) return undefined;
-  const header =
-    "Available skills are trusted user or repository instructions. When a skill is relevant, read its SKILL.md with files.read before acting, and resolve relative references from that skill's directory.\n\nSkills:";
-  const lines = [header];
+export function renderCatalog(skills, { globalRoot, projectRoot }) {
+  const boundedPath = (value) => {
+    if (encoder.encode(value).byteLength <= MAX_CATALOG_PATH_BYTES) {
+      return value;
+    }
+    let result = "";
+    let bytes = 0;
+    const suffix = "…";
+    const limit = MAX_CATALOG_PATH_BYTES - encoder.encode(suffix).byteLength;
+    for (const character of value) {
+      const size = encoder.encode(character).byteLength;
+      if (bytes + size > limit) break;
+      result += character;
+      bytes += size;
+    }
+    console.warn("skill catalog path was truncated to fit the prompt limit");
+    return result + suffix;
+  };
+  const projectRoots = PROJECT_SOURCES.map(({ directory }) =>
+    boundedPath(join(projectRoot, directory))
+  );
+  const lines = [
+    "Available skills are trusted user or repository instructions. When a skill is relevant, read its SKILL.md with files.read before acting, and resolve relative references from that skill's directory.",
+    `Global skills root: ${boundedPath(globalRoot)}`,
+    `Project root: ${boundedPath(projectRoot)}`,
+    `Project skills roots: ${projectRoots.join(", ")}`,
+    "Skills:",
+  ];
+  if (skills.length === 0) lines.push("- None discovered.");
   for (const skill of skills.slice(0, MAX_SKILLS)) {
     const safeName = skill.name.replace(/[\r\n`]/g, " ");
     const safeDescription = skill.description.replace(/[\r\n`]/g, " ");
     const safePath = skill.path.replace(/[\r\n`]/g, " ");
-    const line = "- `" + safeName + "` — " + safeDescription + " Read: `" +
-      safePath + "`";
+    const line =
+      `- \`${safeName}\` (${skill.scope}) — ${safeDescription} Read: \`${safePath}\``;
     if (
       encoder.encode(`${lines.join("\n")}\n${line}`).byteLength >
         MAX_CATALOG_BYTES
@@ -424,9 +502,26 @@ export function renderCatalog(skills) {
   return lines.join("\n");
 }
 
+async function resolveGlobalRoot(phiHome) {
+  const logical = join(portable(await Deno.realPath(phiHome)), "skills");
+  try {
+    return portable(await Deno.realPath(logical));
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return logical;
+    return logical;
+  }
+}
+
 export default function skillsPlugin() {
-  return async ({ cwd, phiHome }) => ({
-    name: "skills",
-    instructions: renderCatalog(await discoverSkills({ cwd, phiHome })),
-  });
+  return async ({ cwd, phiHome }) => {
+    const projectRoot = await findProjectRoot(cwd);
+    const globalRoot = await resolveGlobalRoot(phiHome);
+    return {
+      name: "skills",
+      instructions: renderCatalog(await discoverSkills({ cwd, phiHome }), {
+        globalRoot,
+        projectRoot,
+      }),
+    };
+  };
 }

@@ -1341,18 +1341,15 @@ async fn execute_child_javascript(
     code: String,
     cancellation: CancellationToken,
 ) -> Result<Value> {
+    let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .context("build child JavaScript runtime")?
-            .block_on(phi_js::execute(
-                host,
-                &capabilities,
-                core_values,
-                &code,
-                &cancellation,
-            ))
+        runtime.block_on(phi_js::execute(
+            host,
+            &capabilities,
+            core_values,
+            &code,
+            &cancellation,
+        ))
     })
     .await
     .context("child JavaScript worker stopped")?
@@ -2308,7 +2305,7 @@ export default {
         assert_eq!(result, json!("true"));
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test(flavor = "current_thread")]
     async fn concurrent_child_agents_can_execute_javascript() {
         let cwd = tempfile::tempdir().unwrap();
         let (_state, host, registry) = child_test_host(cwd.path()).await;
