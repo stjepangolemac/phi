@@ -93,6 +93,7 @@ struct App {
     catalog: CommandCatalog,
     session_id: Option<String>,
     transcript: Vec<(String, String)>,
+    history_hydrated: bool,
     current_model: String,
     current_model_revision: u64,
     current_model_cache: Option<RenderedLiveModel>,
@@ -222,6 +223,7 @@ impl App {
             options,
             catalog,
             transcript,
+            history_hydrated: false,
             current_model: String::new(),
             current_model_revision: 0,
             current_model_cache: None,
@@ -512,6 +514,7 @@ impl App {
 
     fn reset_chat_state(&mut self) {
         self.transcript.clear();
+        self.history_hydrated = false;
         self.transcript_cache.clear();
         self.transcript_offsets.clear();
         self.current_model.clear();
@@ -657,7 +660,7 @@ impl App {
         match event {
             RuntimeEvent::Session { id } => self.session_id = Some(id),
             RuntimeEvent::History { messages } => self.restore_history(messages),
-            RuntimeEvent::UserMessage { .. } => {}
+            RuntimeEvent::UserMessage { .. } => self.history_hydrated = true,
             RuntimeEvent::QueuedMessagesInjected { contents } => {
                 for content in &contents {
                     if self.steering_queue.front() == Some(content) {
@@ -920,6 +923,7 @@ impl App {
                 }
             }
             RuntimeEvent::Finished { content } => {
+                self.history_hydrated = true;
                 self.current_commentary = None;
                 self.current_reasoning_summary = None;
                 if !self.final_response_rendered
@@ -1030,6 +1034,9 @@ impl App {
     }
 
     fn restore_history(&mut self, messages: Vec<serde_json::Value>) {
+        if self.history_hydrated {
+            return;
+        }
         let trailing = std::mem::take(&mut self.transcript);
         self.transcript_cache.clear();
         let mut tool_names = HashMap::new();
@@ -1114,6 +1121,7 @@ impl App {
         for (role, content) in trailing {
             self.push_transcript(role, content);
         }
+        self.history_hydrated = true;
     }
 
     fn mark_response_start_after_activity(&mut self) {
@@ -3890,6 +3898,65 @@ mod tests {
             ]
         );
         assert_eq!(app.transcript.last().unwrap().1, "new question");
+    }
+
+    #[tokio::test]
+    async fn restored_history_does_not_duplicate_an_already_rendered_turn() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let mut app = app();
+                app.push_transcript("you", "old question");
+                app.on_runtime(RuntimeEvent::Finished {
+                    content: "old answer".into(),
+                });
+                app.composer.text = "new question".into();
+                app.submit();
+
+                app.on_runtime(RuntimeEvent::History {
+                    messages: vec![
+                        serde_json::json!({
+                            "kind": "message", "role": "user",
+                            "content": "old question"
+                        }),
+                        serde_json::json!({
+                            "kind": "message", "role": "assistant",
+                            "phase": "final_answer", "content": "old answer"
+                        }),
+                    ],
+                });
+
+                assert_eq!(
+                    app.transcript,
+                    [
+                        ("you".into(), "old question".into()),
+                        ("phi".into(), "old answer".into()),
+                        ("turn_end".into(), "Worked for 0s".into()),
+                        ("you".into(), "new question".into()),
+                    ]
+                );
+            })
+            .await;
+    }
+
+    #[test]
+    fn an_error_before_history_does_not_suppress_later_hydration() {
+        let mut app = app();
+        app.on_runtime(RuntimeEvent::Error {
+            message: "initialization failed".into(),
+        });
+        app.on_runtime(RuntimeEvent::History {
+            messages: vec![serde_json::json!({
+                "kind": "message", "role": "user", "content": "old question"
+            })],
+        });
+
+        assert_eq!(
+            app.transcript,
+            [
+                ("you".into(), "old question".into()),
+                ("error".into(), "initialization failed".into()),
+            ]
+        );
     }
 
     #[test]
