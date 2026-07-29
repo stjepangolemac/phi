@@ -266,26 +266,68 @@ export async function readSse(response, onEvent) {
   if (!completed) throw new PrematureResponseError();
 }
 
-function executeTool() {
-  return {
-    type: "function",
-    name: "execute",
-    description:
-      'Run JavaScript in a fresh isolate. The code must be JavaScript, never shell syntax. Call registered globals inside it for every external action, for example await web.search({query: "..."}) or await process.exec({command: "..."}), then return compact JSON.',
-    strict: true,
-    parameters: {
-      type: "object",
-      properties: {
-        code: {
-          type: "string",
-          description:
-            "JavaScript statements forming an async function body. Use process.exec({command}) from JavaScript when a shell command is needed.",
+export function computeTools() {
+  const integer = { type: "integer", minimum: 0 };
+  return [
+    {
+      type: "function",
+      name: "compute",
+      description:
+        "Run JavaScript in a fresh isolate. Use direct exec({command, stdin?}) for shell commands. Set detachAfterMs to detach caller waiting without stopping the computation.",
+      strict: false,
+      parameters: {
+        type: "object",
+        properties: {
+          code: {
+            type: "string",
+            description:
+              "JavaScript statements forming an async function body.",
+          },
+          detachAfterMs: integer,
         },
+        required: ["code"],
+        additionalProperties: false,
       },
-      required: ["code"],
-      additionalProperties: false,
     },
-  };
+    {
+      type: "function",
+      name: "compute_poll",
+      description:
+        "Inspect a computation, optionally wait, or request a bounded output tail for one capability invocation. Default wait is 0ms and default output bytes is 4096.",
+      strict: false,
+      parameters: {
+        type: "object",
+        properties: {
+          jobId: { type: "string" },
+          waitMs: integer,
+          output: {
+            type: "object",
+            properties: {
+              capabilityId: { type: "string" },
+              bytes: { type: "integer", minimum: 1 },
+            },
+            required: ["capabilityId"],
+            additionalProperties: false,
+          },
+        },
+        required: ["jobId"],
+        additionalProperties: false,
+      },
+    },
+    {
+      type: "function",
+      name: "compute_cancel",
+      description:
+        "Cancel a running computation and its active capability work.",
+      strict: true,
+      parameters: {
+        type: "object",
+        properties: { jobId: { type: "string" } },
+        required: ["jobId"],
+        additionalProperties: false,
+      },
+    },
+  ];
 }
 
 export function responseAccumulator(emit) {
@@ -500,7 +542,7 @@ export default function openaiPlugin() {
           model: params.model,
           instructions: params.instructions,
           input: inputItems(params.messages ?? []),
-          tools: [executeTool()],
+          tools: computeTools(),
           tool_choice: "auto",
           parallel_tool_calls: true,
           prompt_cache_key: params.sessionId,

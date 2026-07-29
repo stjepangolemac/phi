@@ -163,27 +163,27 @@ async fn run_rpc(mut options: phi_runtime::RunOptions) -> Result<()> {
     let structured = options.output_schema.is_some();
     let mut handle = phi_runtime::start(options, prompt.into());
     let mut session_id = None;
-    let mut background_jobs = HashSet::new();
+    let mut compute_jobs = HashSet::new();
     while let Some(event) = handle.events.recv().await {
         match &event {
             phi_runtime::RuntimeEvent::Session { id } => session_id = Some(id.clone()),
-            phi_runtime::RuntimeEvent::BackgroundStarted { job_id, .. } => {
-                background_jobs.insert(job_id.clone());
+            phi_runtime::RuntimeEvent::ComputeDetached { job_id, .. } => {
+                compute_jobs.insert(job_id.clone());
                 emit_json(&serde_json::json!({
                     "jsonrpc": "2.0",
                     "method": "agent.event",
                     "params": event
                 }))?;
             }
-            phi_runtime::RuntimeEvent::BackgroundCompleted { job_id, .. } => {
-                background_jobs.remove(job_id);
+            phi_runtime::RuntimeEvent::ComputeCompleted { job_id, .. } => {
+                compute_jobs.remove(job_id);
                 emit_json(&serde_json::json!({
                     "jsonrpc": "2.0",
                     "method": "agent.event",
                     "params": event
                 }))?;
             }
-            phi_runtime::RuntimeEvent::Finished { content } if background_jobs.is_empty() => {
+            phi_runtime::RuntimeEvent::Finished { content } if compute_jobs.is_empty() => {
                 let value = if structured {
                     match serde_json::from_str(content) {
                         Ok(value) => value,
@@ -232,21 +232,21 @@ async fn run_frontend(
 ) -> Result<()> {
     let mut handle = phi_runtime::start(options, prompt);
     let mut streamed = false;
-    let mut background_jobs = HashSet::new();
+    let mut compute_jobs = HashSet::new();
     while let Some(event) = handle.events.recv().await {
         match &event {
-            phi_runtime::RuntimeEvent::BackgroundStarted { job_id, .. } => {
-                background_jobs.insert(job_id.clone());
+            phi_runtime::RuntimeEvent::ComputeDetached { job_id, .. } => {
+                compute_jobs.insert(job_id.clone());
             }
-            phi_runtime::RuntimeEvent::BackgroundCompleted { job_id, .. } => {
-                background_jobs.remove(job_id);
+            phi_runtime::RuntimeEvent::ComputeCompleted { job_id, .. } => {
+                compute_jobs.remove(job_id);
             }
             _ => {}
         }
         if json_output {
             emit_json(&event)?;
             match event {
-                phi_runtime::RuntimeEvent::Finished { .. } if background_jobs.is_empty() => {
+                phi_runtime::RuntimeEvent::Finished { .. } if compute_jobs.is_empty() => {
                     return Ok(());
                 }
                 phi_runtime::RuntimeEvent::Error { message } => bail!(message),
@@ -275,7 +275,7 @@ async fn run_frontend(
                 } else {
                     println!("{content}")
                 }
-                if background_jobs.is_empty() {
+                if compute_jobs.is_empty() {
                     return Ok(());
                 }
                 streamed = false;

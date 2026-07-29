@@ -1,8 +1,34 @@
 import {
+  computeTools,
   readSse,
   responseAccumulator,
   retryResponsesRequest,
 } from "../plugins/openai/plugin.js";
+
+Deno.test("provider exposes exactly the compute lifecycle tools", () => {
+  const tools = computeTools();
+  const names = tools.map((tool) => tool.name);
+  if (
+    JSON.stringify(names) !== JSON.stringify([
+      "compute",
+      "compute_poll",
+      "compute_cancel",
+    ])
+  ) {
+    throw new Error("unexpected tools: " + JSON.stringify(names));
+  }
+  if (
+    tools.some((tool) =>
+      tool.name === "execute" || tool.name === "compute_repl"
+    )
+  ) {
+    throw new Error("stale provider tool exposed");
+  }
+  const poll = tools.find((tool) => tool.name === "compute_poll");
+  if (poll.parameters.properties.output.properties.bytes.minimum !== 1) {
+    throw new Error("compute_poll bytes must be positive");
+  }
+});
 
 function stream(...events) {
   const body = events

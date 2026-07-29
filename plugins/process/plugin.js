@@ -1,189 +1,106 @@
-const jobs = new Map();
-
-function cursor(job) {
-  return { stdout: job.stdout.length, stderr: job.stderr.length };
-}
-
-function outputSince(job, requested = {}) {
-  const stdout = requested?.stdout ?? 0;
-  const stderr = requested?.stderr ?? 0;
-  for (const [name, value, length] of [
-    ["cursor.stdout", stdout, job.stdout.length],
-    ["cursor.stderr", stderr, job.stderr.length],
-  ]) {
-    if (!Number.isSafeInteger(value) || value < 0 || value > length) {
-      throw new Error(name + " must be an integer between 0 and " + length);
-    }
-  }
-  return {
-    stdout: job.stdout.slice(stdout),
-    stderr: job.stderr.slice(stderr),
-    cursor: cursor(job),
-  };
-}
-
-async function drain(stream, job, field) {
+async function drain(stream, field, result, emit) {
   const reader = stream.getReader();
-  const text = new TextDecoder();
+  const decoder = new TextDecoder();
   try {
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
-      job[field] += text.decode(value, { stream: true });
+      const text = decoder.decode(value, { stream: true });
+      if (text) {
+        result[field] += text;
+        emit(field, text);
+      }
     }
-    job[field] += text.decode();
+    const text = decoder.decode();
+    if (text) {
+      result[field] += text;
+      emit(field, text);
+    }
   } finally {
     reader.releaseLock();
   }
 }
 
-function result(job, requested) {
-  return {
-    jobId: job.id,
-    status: job.status,
-    ...(job.status === "completed"
-      ? { success: job.success, exitCode: job.exitCode }
-      : {}),
-    ...outputSince(job, requested),
-  };
-}
-
-function requireJob(jobId) {
-  if (typeof jobId !== "string" || jobId.length === 0) {
-    throw new Error("jobId must be a non-empty string");
-  }
-  const job = jobs.get(jobId);
-  if (!job) throw new Error("unknown process job: " + jobId);
-  return job;
-}
-
-async function spawn(command, backgroundAfterMs, context) {
+async function execute(command, stdin, context) {
   const shell = Deno.env.get("SHELL") || "/bin/sh";
   const child = new Deno.Command(shell, {
     cwd: context.cwd,
     args: ["-lc", command],
+    stdin: stdin === undefined ? "null" : "piped",
     stdout: "piped",
     stderr: "piped",
-    signal: context.signal,
   }).spawn();
-  const job = {
-    id: "job-" + crypto.randomUUID(),
-    command,
-    sessionId: context.sessionId,
-    child,
-    stdout: "",
-    stderr: "",
-    status: "running",
-    success: undefined,
-    exitCode: undefined,
-    backgrounded: false,
+  const terminateTree = async (pid) => {
+    try {
+      const listed = await new Deno.Command("pgrep", {
+        args: ["-P", String(pid)],
+        stdout: "piped",
+        stderr: "null",
+      }).output();
+      const children = new TextDecoder().decode(listed.stdout).trim()
+        .split("\n").filter(Boolean).map(Number).filter(Number.isSafeInteger);
+      await Promise.all(children.map(terminateTree));
+    } catch {
+      // The process may already have exited, or pgrep may be unavailable.
+    }
+    try {
+      Deno.kill(pid, "SIGTERM");
+    } catch {
+      // Races with normal completion are expected.
+    }
   };
-  jobs.set(job.id, job);
-  const readers = Promise.all([
-    drain(child.stdout, job, "stdout"),
-    drain(child.stderr, job, "stderr"),
-  ]);
-  job.completion = (async () => {
-    const status = await child.status;
-    await readers;
-    job.status = "completed";
-    job.success = status.success;
-    job.exitCode = status.code;
-    if (job.backgrounded) {
-      context.notify("process.completed", {
-        sessionId: job.sessionId,
-        jobId: job.id,
-        command: job.command,
-        success: job.success,
-        exitCode: job.exitCode,
-      });
+  const abort = () => void terminateTree(child.pid);
+  context.signal.addEventListener("abort", abort, { once: true });
+  const result = { stdout: "", stderr: "" };
+  const input = stdin === undefined ? Promise.resolve() : (async () => {
+    const writer = child.stdin.getWriter();
+    try {
+      await writer.write(new TextEncoder().encode(stdin));
+    } finally {
+      await writer.close();
     }
-    return job;
   })();
-
-  if (backgroundAfterMs > 0) {
-    const winner = await Promise.race([
-      job.completion.then(() => "completed"),
-      new Promise((resolve) => setTimeout(() => resolve("background"), backgroundAfterMs)),
+  let status;
+  try {
+    [status] = await Promise.all([
+      child.status,
+      input,
+      drain(child.stdout, "stdout", result, context.emit),
+      drain(child.stderr, "stderr", result, context.emit),
     ]);
-    if (winner === "completed") {
-      const completed = result(job, {});
-      jobs.delete(job.id);
-      return completed;
-    }
+    context.signal.throwIfAborted();
+  } finally {
+    context.signal.removeEventListener("abort", abort);
   }
-
-  job.backgrounded = true;
-  context.notify("process.backgrounded", {
-    sessionId: job.sessionId,
-    jobId: job.id,
-    command: job.command,
-  });
-  if (job.status === "completed") {
-    context.notify("process.completed", {
-      sessionId: job.sessionId,
-      jobId: job.id,
-      command: job.command,
-      success: job.success,
-      exitCode: job.exitCode,
-    });
-  }
-  return result(job, {});
+  return {
+    success: status.success,
+    exitCode: status.code,
+    stdout: result.stdout,
+    stderr: result.stderr,
+  };
 }
 
 export default function processPlugin() {
   return {
     name: "process",
-    capabilities: [
-      {
-        name: "process.exec",
-        signature: "process.exec({ command, backgroundAfterMs? })",
-        description: "Run a shell command. It backgrounds after 3000ms by default; pass 0 to background immediately.",
-        returns: "A completed result, or { status: \u0022running\u0022, jobId, stdout, stderr, cursor }.",
-        errors: "Fails when arguments are invalid, the shell cannot start, or a foreground call is cancelled.",
-        async run({ command, backgroundAfterMs = 3000 }, context) {
-          if (typeof command !== "string" || command.length === 0) {
-            throw new Error("command must be a non-empty string");
-          }
-          if (!Number.isSafeInteger(backgroundAfterMs) || backgroundAfterMs < 0) {
-            throw new Error("backgroundAfterMs must be a non-negative integer");
-          }
-          return await spawn(command, backgroundAfterMs, context);
-        },
+    capabilities: [{
+      // Namespaced only in the internal registry; bootstrap exposes exec().
+      name: "process.exec",
+      signature: "exec({ command, stdin?, label? })",
+      description:
+        "Run a shell command to completion. Optional label is local observability metadata.",
+      returns: "{ success, exitCode, stdout, stderr }.",
+      errors:
+        "Fails when arguments are invalid, the shell cannot start, or the computation is cancelled.",
+      async run({ command, stdin, label: _label }, context) {
+        if (typeof command !== "string" || command.length === 0) {
+          throw new Error("command must be a non-empty string");
+        }
+        if (stdin !== undefined && typeof stdin !== "string") {
+          throw new Error("stdin must be a string");
+        }
+        return await execute(command, stdin, context);
       },
-      {
-        name: "process.poll",
-        signature: "process.poll({ jobId, cursor?, waitMs? })",
-        description: "Wait up to 5000ms by default for a background command, then read output produced after an optional cursor. Pass waitMs: 0 to check immediately.",
-        returns: "{ jobId, status, stdout, stderr, cursor, success?, exitCode? }.",
-        errors: "Fails when the job is unknown, the cursor is invalid, or waitMs is not a non-negative integer.",
-        async run({ jobId, cursor, waitMs = 5000 }) {
-          const job = requireJob(jobId);
-          if (!Number.isSafeInteger(waitMs) || waitMs < 0) {
-            throw new Error("waitMs must be a non-negative integer");
-          }
-          if (job.status === "running" && waitMs > 0) {
-            await Promise.race([
-              job.completion,
-              new Promise((resolve) => setTimeout(resolve, waitMs)),
-            ]);
-          }
-          return result(job, cursor);
-        },
-      },
-      {
-        name: "process.kill",
-        signature: "process.kill({ jobId })",
-        description: "Terminate a running background command.",
-        returns: "The command's completed result after termination.",
-        errors: "Fails when the job is unknown or cannot be terminated.",
-        async run({ jobId }) {
-          const job = requireJob(jobId);
-          if (job.status === "running") job.child.kill("SIGTERM");
-          await job.completion;
-          return result(job, {});
-        },
-      },
-    ],
+    }],
   };
 }

@@ -1,6 +1,6 @@
 ---
 name: phi-harness
-description: Inspect, explain, configure, extend, or modify the Phi JavaScript code-mode harness, including its Deno plugins, embedded V8 execute tool, providers, capabilities, sessions, and TUI.
+description: Inspect, explain, configure, extend, or modify the Phi JavaScript code-mode harness, including its Deno plugins, embedded V8 compute lifecycle, providers, capabilities, sessions, and TUI.
 ---
 
 # Phi harness

@@ -1,9 +1,11 @@
 # Phi
 
-Phi is a JavaScript code-mode agent harness. The model sees one tool:
+Phi is a JavaScript code-mode agent harness. The model sees three computation lifecycle tools:
 
 ```js
-execute({ code: "return await files.read({ path: 'README.md' });" })
+compute({ code: "return await files.read({ path: 'README.md' });" })
+compute_poll({ jobId: "compute-...", waitMs: 5000 })
+compute_cancel({ jobId: "compute-..." })
 ```
 
 Each call runs as an async JavaScript function body in a fresh embedded V8 isolate powered by `deno_core`. The isolate has modern JavaScript and promises, but no imports, filesystem, network, subprocess, environment, or other ambient runtime APIs. It receives only the frozen namespaced APIs registered by the active plugins. Intermediate data stays in the isolate and only a JSON-compatible result returns to the model. Serialized results are limited to 64 KiB; oversized results become small structured errors before Phi persists them.
@@ -35,7 +37,7 @@ phi --json status
 phi check-config
 ```
 
-The default starting directory is the process current directory. It is used for relative plugin paths and `process.exec`; absolute paths are unrestricted. `phi resume` opens a newest-first session picker; the explicit session-and-prompt form remains available for scripts. The TUI supports steering, cancellation, durable resume, and model/reasoning/service-tier selection. Initial execution is full-auto: there is no approval or permission mode.
+The default starting directory is the process current directory. It is used for relative plugin paths and `exec`; absolute paths are unrestricted. `phi resume` opens a newest-first session picker; the explicit session-and-prompt form remains available for scripts. The TUI supports steering, cancellation, durable resume, and model/reasoning/service-tier selection. Initial execution is full-auto: there is no approval or permission mode.
 
 ## Configuration
 
@@ -129,9 +131,13 @@ Plugins are fully trusted. The shared Deno host runs with `-A`, so plugins may r
 
 The model-generated isolate is a different trust boundary: it has no module loader or ambient Deno APIs and can reach the outside world only through registered capabilities.
 
-The model-facing `execute({ code })` input is always JavaScript, never shell syntax. JavaScript can compose any registered capability and calls `process.exec({ command })` only when it needs a shell. Commands background after three seconds by default; pass `backgroundAfterMs: 0` to background immediately.
+The model-facing `compute({ code, detachAfterMs? })` input is always JavaScript, never shell syntax. Omit `detachAfterMs` to wait, use zero to detach immediately, or use a positive threshold to wait briefly before detaching. JavaScript can compose any registered capability and calls the direct frozen global `exec({ command, stdin?, label? })` only when it needs a shell. There is no `process` global.
 
-The provider message phase controls turn completion. Commentary remains progress output and Phi continues the provider loop. Only an explicit final-answer message finishes the turn. The model contract reserves final answers for completed objectives or concrete blockers that require user input. It also prohibits delegating work by launching another agent harness through `process.exec`.
+`compute_poll({ jobId, waitMs?, output? })` checks immediately by default; positive `waitMs` performs bounded waiting. Normal polls return compact status and capability invocation metadata without output. To inspect one invocation, pass `output: { capabilityId, bytes? }`; `bytes` defaults to 4096, must be positive, and is capped below the 64 KiB tool-result boundary. Each invocation retains at most 64 KiB total across stdout and stderr as a rolling UTF-8-safe tail. Output snapshots report whether older data was overwritten and whether the byte selection omitted retained data. Polling has no cursor and is intentionally lossy.
+
+`compute_cancel({ jobId })` deterministically returns the terminal computation state after propagating cancellation through the isolate and active plugin, child-provider, agent, and shell work. Completed jobs retain only their bounded serialized result or stable error; completed V8 isolates are released.
+
+The provider message phase controls turn completion. Commentary remains progress output and Phi continues the provider loop. Only an explicit final-answer message finishes the turn. The model contract reserves final answers for completed objectives or concrete blockers that require user input. It also prohibits delegating work by launching another agent harness through `exec`.
 
 ## Bundled capabilities
 
@@ -139,16 +145,14 @@ The provider message phase controls turn completion. Commentary remains progress
 - `search.text({ pattern, paths?, glob?, hidden? })`: ripgrep content search.
 - `search.files({ pattern?, glob?, hidden? })`: ripgrep file discovery.
 - `patch.apply({ patch })`: Codex-style `*** Begin Patch` edits.
-- `process.exec({ command, backgroundAfterMs? })`: run through `$SHELL -lc`, returning a job handle if still active after the threshold (3000ms by default).
-- `process.poll({ jobId, cursor?, waitMs? })`: wait up to five seconds by default for completion and retrieve output produced after a cursor; use `waitMs: 0` for an immediate check.
-- `process.kill({ jobId })`: terminate a running background command.
+- `exec({ command, stdin?, label? })`: run through `$SHELL -lc` to completion, incrementally publishing visible stdout/stderr while retaining `{ success, exitCode, stdout, stderr }` as its result.
 - `web.search({ query })`: a separate OpenAI Responses request with hosted web search.
 - `phi.session()`: current session identifier, starting directory, model, reasoning effort, and service tier.
 - `agent(prompt, { label?, output? })`: run a fresh isolated child Phi agent with the current model, working directory, and configured capabilities. The child cannot call `agent()` recursively. It returns final text, or parsed schema-validated JSON when `output` is a strict JSON Schema. `label` is local tracing metadata and is never sent to the model.
 
 Child agents start with only their prompt: they do not inherit parent messages, provider items, or durable session history, and their commentary, reasoning, and tool activity do not enter the parent transcript. Parent cancellation aborts child provider, isolate, and plugin work. Structured output is rejected before execution when the selected provider does not support native strict schemas. Stable failures use `[agent.CODE]` prefixes: `provider_failure`, `cancelled`, `refusal`, `invalid_schema`, `invalid_json`, `schema_validation_failed`, `incomplete_response`, `unsupported_provider`, and `recursive_call`.
 
-Background completion wakes the active session, allowing the agent to poll final output even after its previous turn finished. Jobs live only while Phi remains open. PTYs, process stdin, workflows, and planning are intentionally absent; `agent()` is the sole core-owned child orchestration primitive.
+Detached computation completion wakes the active session, allowing the agent to poll final output even after its previous turn finished. Jobs are session-scoped and live only while Phi remains open. PTYs, workflows, and planning are intentionally absent; `agent()` is the sole core-owned child orchestration primitive.
 
 ## Skills
 
@@ -172,9 +176,9 @@ It uses the existing ChatGPT subscription credentials in `~/.codex/auth.json` on
 
 The OpenAI plugin retries transient HTTP 5xx and connection failures four times with exponential jittered backoff. It separately retries replay-safe stream failures five times and shows reconnect progress in the activity status. Model generation and `web.search` share this policy. Authentication, invalid-request, quota, context, and policy failures are not retried.
 
-Provider requests use the Responses streaming endpoint, preserve provider items needed across turns, expose only the `execute` function tool, and opt into OpenAI server-managed compaction with `context_management: [{ type: "compaction" }]`. Phi has no local compactor or threshold.
+Provider requests use the Responses streaming endpoint, preserve provider items needed across turns, expose exactly the `compute`, `compute_poll`, and `compute_cancel` function tools, and opt into OpenAI server-managed compaction with `context_management: [{ type: "compaction" }]`. Phi has no local compactor or threshold.
 
-No plugin or hosted provider operation can surface as another model-facing tool. Capabilities such as `web.search` run only when JavaScript inside `execute` calls them, and appear live as actions nested under that execution.
+No plugin or hosted provider operation can surface as another model-facing tool. Capabilities such as `web.search` run only when JavaScript inside `compute` calls them, and appear live as actions nested under that execution.
 
 ## RPC and recovery
 
@@ -189,7 +193,7 @@ The trusted host protocol is newline-delimited JSON with protocol version `1`:
 
 IDs multiplex concurrent calls. The host gives each call an `AbortController`; plugin logs go to stderr so stdout stays protocol-only. If the host exits, all in-flight calls fail. Phi may restart the host once and rebuild the registry, but never replays an uncertain call.
 
-The TUI traces every isolate capability call automatically. Calls appear immediately under the current `execute` action's live `Working` block, remain in start order during concurrent execution, and update with success, failure, cancellation, and duration. Argument previews are bounded and sensitive-looking fields are redacted; intermediate results are not displayed.
+The TUI traces every isolate capability call automatically. Calls appear immediately under the current computation's live `Working` block, remain in start order during concurrent execution, and update with success, failure, cancellation, and duration. Argument previews are bounded and sensitive-looking fields are redacted; intermediate results are not displayed.
 
 ## Resource policy
 
@@ -197,7 +201,7 @@ The first release deliberately sets no source, wall-time, CPU, heap, stack, outp
 
 ## Sessions and observability
 
-Sessions are durable under `$PHI_HOME/sessions`. `state.json` stores normalized messages, capability lifecycle records, and current model selection; `events.jsonl` records user, execute, and capability events. Resume loads that conversation with the current `config.js` and reconstructs completed action lists.
+Sessions are durable under `$PHI_HOME/sessions`. `state.json` stores normalized messages, capability lifecycle records, and current model selection; `events.jsonl` records user, compute, and capability events. Resume loads that conversation with the current `config.js` and reconstructs completed action lists.
 
 Runtime logging is opt-in:
 

@@ -14,7 +14,7 @@ Phi is a Rust-hosted JavaScript code-mode harness.
 
 ## Trust boundaries
 
-Each model `execute` call receives a fresh V8 context with modern JavaScript and promises. It has no module loader or ambient filesystem, network, environment, or subprocess API. Frozen namespaced globals call one internal async Rust op, which routes registered capabilities to the trusted plugin host. Only JSON-compatible results cross back. Serialized results are limited to 64 KiB; oversized results become small structured errors before Phi persists them.
+Each model `compute` call receives a fresh V8 context with modern JavaScript and promises. It has no module loader or ambient filesystem, network, environment, or subprocess API. Frozen namespaced globals plus direct core `agent()`, `phi.session()`, and shell `exec()` call one internal async Rust op. Only JSON-compatible results cross back, with a 64 KiB serialized limit.
 
 One persistent `deno -A` process per Phi process loads all configured plugins. Plugins are fully trusted and have normal user authority. Rust does not sandbox them, proxy their network calls, or manage their secrets.
 
@@ -23,12 +23,12 @@ One persistent `deno -A` process per Phi process loads all configured plugins. P
 1. Materialize the versioned JS host, official plugins, and import map under `$PHI_HOME/builtins/<version>`.
 2. Load current `config.js`, perform protocol version handshake, validate plugins and bounded prompt instructions, reject capability/model collisions, and publish the registry.
 3. Build compact instructions from all registered capability metadata and send normalized history to the selected provider.
-4. The provider streams frontend-neutral text deltas and may request the single `execute` tool. Provider and plugin events cannot introduce other top-level tools.
+4. The provider streams frontend-neutral text deltas and may request `compute`, `compute_poll`, or `compute_cancel`. Provider and plugin events cannot introduce other top-level tools.
 5. Create a fresh isolate, expose the registry as globals, run the JavaScript async function body, and route its internal capability promises through Rust to Deno.
-6. Persist the provider items, execute call, and result, then continue until the provider emits an explicit final-answer message. Commentary-only responses do not finish the turn. The model contract reserves final answers for completed objectives or concrete blockers and prohibits subprocess delegation to another agent harness.
+6. Persist provider items and bounded lifecycle results, then continue until the provider emits an explicit final-answer message. Detached jobs remain alive in memory and wake their owning session on completion.
 
 Cancellation terminates synchronous infinite V8 execution and propagates an `AbortSignal` to pending plugin calls. Host death fails every in-flight call. The runtime may restart the host once, rebuild the registry, and never replays an uncertain operation.
 
-The Rust dispatcher owns `agent()`. It bypasses plugin capability dispatch and runs a re-entrant child provider/execute loop with a new ephemeral ID, empty history, inherited model settings and working directory, and a registry cloned from the parent with `agent.run` removed. Child streaming and nested capability events stay out of the durable parent transcript; only the returned text or JSON becomes the parent execute result. Labels are observability metadata only.
+The Rust dispatcher owns `agent()`. It bypasses plugin capability dispatch and runs a re-entrant child provider/compute loop with a new ephemeral ID, empty history, inherited model settings and working directory, and a registry cloned from the parent with `agent.run` removed. Explicit child output may enter the parent capability's bounded visible-output tail, but hidden reasoning never does. Labels are observability metadata only.
 
 OpenAI server-managed compaction is provider behavior. Phi does not run a local context compactor.

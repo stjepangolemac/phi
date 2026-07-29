@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -121,7 +121,7 @@ struct App {
     tool_started: HashMap<String, (String, Instant)>,
     tool_blocks: HashMap<String, usize>,
     action_groups: HashMap<String, ActionGroup>,
-    background_jobs: HashMap<String, BackgroundJob>,
+    compute_jobs: HashSet<String>,
     final_response_rendered: bool,
     command_filter: Option<String>,
     command_selected: usize,
@@ -161,11 +161,6 @@ struct ActionTrace {
     started: Instant,
     duration_ms: Option<u64>,
     error: Option<String>,
-}
-
-struct BackgroundJob {
-    command: String,
-    block: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -251,7 +246,7 @@ impl App {
             tool_started: HashMap::new(),
             tool_blocks: HashMap::new(),
             action_groups: HashMap::new(),
-            background_jobs: HashMap::new(),
+            compute_jobs: HashSet::new(),
             final_response_rendered: false,
             command_filter: None,
             command_selected: 0,
@@ -535,7 +530,7 @@ impl App {
         self.tool_started.clear();
         self.tool_blocks.clear();
         self.action_groups.clear();
-        self.background_jobs.clear();
+        self.compute_jobs.clear();
         self.final_response_rendered = false;
         self.command_filter = None;
         self.command_selected = 0;
@@ -841,7 +836,7 @@ impl App {
                 self.tool_started
                     .insert(call_id.clone(), (name.clone(), Instant::now()));
                 let (role, content) = match name.as_str() {
-                    "execute" => {
+                    "compute" => {
                         self.action_groups.insert(
                             call_id.clone(),
                             ActionGroup {
@@ -872,8 +867,10 @@ impl App {
                 if let Some(index) = block
                     && let Some((_, content)) = self.transcript.get_mut(index)
                 {
-                    if name == "execute" {
-                        let failure = result["error"].as_str();
+                    if name == "compute" {
+                        let failure = result["error"]
+                            .as_str()
+                            .or_else(|| result["error"]["message"].as_str());
                         if let Some(group) = self.action_groups.remove(&call_id) {
                             *content = action_group_content(&group, true, failure);
                         } else {
@@ -928,47 +925,13 @@ impl App {
                     self.refresh_action_group(&execution_id, false, None);
                 }
             }
-            RuntimeEvent::BackgroundStarted { job_id, command } => {
-                let block = self.transcript.len();
-                self.push_transcript(
-                    "tool",
-                    format!(
-                        "Background job {}\n\nRunning · {command}",
-                        short_job_id(&job_id)
-                    ),
-                );
-                self.background_jobs
-                    .insert(job_id, BackgroundJob { command, block });
+            RuntimeEvent::ComputeDetached { job_id } => {
+                self.compute_jobs.insert(job_id);
+                self.status = "waiting for compute jobs".into();
             }
-            RuntimeEvent::BackgroundCompleted {
-                job_id,
-                command,
-                success,
-                exit_code,
-            } => {
-                let job = self.background_jobs.remove(&job_id);
-                let block = job.as_ref().map(|job| job.block);
-                let command = job.map_or(command, |job| job.command);
-                let status = if success { "Completed" } else { "Failed" };
-                let content = format!(
-                    "Background job {}\n\n{status} · exit {exit_code} · {command}",
-                    short_job_id(&job_id),
-                );
-                if let Some(index) = block
-                    && let Some((_, existing)) = self.transcript.get_mut(index)
-                {
-                    *existing = content;
-                    self.transcript_changed(index);
-                } else {
-                    self.push_transcript("tool", content);
-                }
-                if self.background_jobs.is_empty() {
-                    // Completion starts a runtime continuation. Finished or Error
-                    // owns the handle lifecycle; dropping it here would detach it.
-                    self.status = "processing background completion".into();
-                } else {
-                    self.status = "waiting for background jobs".into();
-                }
+            RuntimeEvent::ComputeCompleted { job_id } => {
+                self.compute_jobs.remove(&job_id);
+                self.status = "processing compute completion".into();
             }
             RuntimeEvent::Finished { content } => {
                 self.history_hydrated = true;
@@ -991,7 +954,7 @@ impl App {
                     "turn_end",
                     format!("Worked for {}", human_duration(elapsed)),
                 );
-                if self.background_jobs.is_empty() {
+                if self.compute_jobs.is_empty() {
                     self.handle = None;
                 }
                 self.compaction_started = None;
@@ -999,10 +962,10 @@ impl App {
                 self.tool_blocks.clear();
                 self.action_groups.clear();
                 self.final_response_rendered = false;
-                self.status = if self.background_jobs.is_empty() {
+                self.status = if self.compute_jobs.is_empty() {
                     "ready".into()
                 } else {
-                    "waiting for background jobs".into()
+                    "waiting for compute jobs".into()
                 };
                 if self.handle.is_none() {
                     if !self.steering_queue.is_empty() {
@@ -1970,11 +1933,6 @@ fn compact_path(path: &std::path::Path) -> String {
         Ok(relative) => format!("~/{}", relative.display()),
         Err(_) => path.display().to_string(),
     }
-}
-
-fn short_job_id(job_id: &str) -> &str {
-    let id = job_id.strip_prefix("job-").unwrap_or(job_id);
-    id.get(..8).unwrap_or(id)
 }
 
 fn picker_area(composer: Rect, height: u16) -> Rect {
@@ -3445,7 +3403,7 @@ mod tests {
         });
         app.on_runtime(RuntimeEvent::ToolStarted {
             call_id: "read".into(),
-            name: "execute".into(),
+            name: "compute".into(),
             arguments: serde_json::json!({ "path": "src/main.rs" }),
         });
         assert_eq!(app.transcript[0], ("phi".into(), "hi".into()));
@@ -3456,18 +3414,18 @@ mod tests {
     fn capability_actions_update_live_and_keep_start_order() {
         let mut app = app();
         app.on_runtime(RuntimeEvent::ToolStarted {
-            call_id: "execute-1".into(),
-            name: "execute".into(),
+            call_id: "compute-1".into(),
+            name: "compute".into(),
             arguments: serde_json::json!({ "code": "Promise.all([])" }),
         });
         app.on_runtime(RuntimeEvent::CapabilityStarted {
-            execution_id: "execute-1".into(),
+            execution_id: "compute-1".into(),
             call_id: "cap-1".into(),
             name: "files.read".into(),
             label: "files.read README.md".into(),
         });
         app.on_runtime(RuntimeEvent::CapabilityStarted {
-            execution_id: "execute-1".into(),
+            execution_id: "compute-1".into(),
             call_id: "cap-2".into(),
             name: "search.text".into(),
             label: "search.text \"PluginHost\"".into(),
@@ -3479,22 +3437,22 @@ mod tests {
         assert_eq!(live.matches('◌').count(), 2);
 
         app.on_runtime(RuntimeEvent::CapabilityCompleted {
-            execution_id: "execute-1".into(),
+            execution_id: "compute-1".into(),
             call_id: "cap-2".into(),
             name: "search.text".into(),
             duration_ms: 8,
             error: Some("pattern rejected".into()),
         });
         app.on_runtime(RuntimeEvent::CapabilityCompleted {
-            execution_id: "execute-1".into(),
+            execution_id: "compute-1".into(),
             call_id: "cap-1".into(),
             name: "files.read".into(),
             duration_ms: 2,
             error: None,
         });
         app.on_runtime(RuntimeEvent::ToolCompleted {
-            call_id: "execute-1".into(),
-            name: "execute".into(),
+            call_id: "compute-1".into(),
+            name: "compute".into(),
             result: serde_json::json!({ "files": 1 }),
         });
 
@@ -3508,33 +3466,24 @@ mod tests {
     }
 
     #[test]
-    fn background_completion_after_finished_keeps_handle_for_continuation() {
+    fn compute_completion_after_finished_keeps_handle_for_continuation() {
         let mut app = app();
-        app.on_runtime(RuntimeEvent::BackgroundStarted {
-            job_id: "job-12345678".into(),
-            command: "sleep 1".into(),
+        app.on_runtime(RuntimeEvent::ComputeDetached {
+            job_id: "compute-12345678".into(),
         });
         app.on_runtime(RuntimeEvent::Finished {
             content: "started it".into(),
         });
-        assert_eq!(app.status, "waiting for background jobs");
+        assert_eq!(app.status, "waiting for compute jobs");
         assert!(app.turn_started.is_none());
 
-        app.on_runtime(RuntimeEvent::BackgroundCompleted {
-            job_id: "job-12345678".into(),
-            command: "sleep 1".into(),
-            success: true,
-            exit_code: 0,
+        app.on_runtime(RuntimeEvent::ComputeCompleted {
+            job_id: "compute-12345678".into(),
         });
 
-        assert_eq!(app.status, "processing background completion");
-        assert!(app.background_jobs.is_empty());
+        assert_eq!(app.status, "processing compute completion");
+        assert!(app.compute_jobs.is_empty());
         assert!(app.turn_started.is_none());
-        assert!(
-            app.transcript
-                .iter()
-                .any(|(_, content)| { content.contains("Completed · exit 0 · sleep 1") })
-        );
 
         app.on_runtime(RuntimeEvent::ActivityChanged {
             activity: "working".into(),
@@ -3542,7 +3491,7 @@ mod tests {
         assert_eq!(app.status, "working");
         assert!(app.turn_started.is_some());
         app.on_runtime(RuntimeEvent::Finished {
-            content: "background result handled".into(),
+            content: "compute result handled".into(),
         });
         assert_eq!(app.status, "ready");
         assert!(app.turn_started.is_none());
@@ -3552,12 +3501,12 @@ mod tests {
     fn cancellation_finalizes_running_actions() {
         let mut app = app();
         app.on_runtime(RuntimeEvent::ToolStarted {
-            call_id: "execute-1".into(),
-            name: "execute".into(),
+            call_id: "compute-1".into(),
+            name: "compute".into(),
             arguments: serde_json::json!({}),
         });
         app.on_runtime(RuntimeEvent::CapabilityStarted {
-            execution_id: "execute-1".into(),
+            execution_id: "compute-1".into(),
             call_id: "cap-1".into(),
             name: "process.exec".into(),
             label: "process.exec \"cargo test\"".into(),
@@ -3582,21 +3531,21 @@ mod tests {
         let mut app = app();
         app.restore_history(vec![
             serde_json::json!({
-                "kind": "tool_call", "call_id": "execute-1", "name": "execute",
+                "kind": "tool_call", "call_id": "compute-1", "name": "compute",
                 "arguments": "{\"code\":\"return await files.read({path:'README.md'})\"}"
             }),
             serde_json::json!({
-                "kind": "capability_call", "execution_id": "execute-1",
+                "kind": "capability_call", "execution_id": "compute-1",
                 "call_id": "cap-1", "name": "files.read",
                 "label": "files.read README.md"
             }),
             serde_json::json!({
-                "kind": "capability_result", "execution_id": "execute-1",
+                "kind": "capability_result", "execution_id": "compute-1",
                 "call_id": "cap-1", "name": "files.read",
                 "duration_ms": 3, "error": null
             }),
             serde_json::json!({
-                "kind": "tool_result", "call_id": "execute-1",
+                "kind": "tool_result", "call_id": "compute-1",
                 "content": "{\"content\":\"# Phi\"}"
             }),
         ]);
@@ -3617,7 +3566,7 @@ mod tests {
         });
         app.on_runtime(RuntimeEvent::ToolStarted {
             call_id: "read".into(),
-            name: "execute".into(),
+            name: "compute".into(),
             arguments: serde_json::json!({ "path": "src/main.rs" }),
         });
         app.on_runtime(RuntimeEvent::ModelDelta {
@@ -3691,7 +3640,7 @@ mod tests {
 
     #[test]
     fn separates_finished_fallback_after_tool_events() {
-        for name in ["execute", "tool"] {
+        for name in ["compute", "tool"] {
             let mut app = app();
             app.on_runtime(RuntimeEvent::ToolStarted {
                 call_id: name.into(),
@@ -3732,12 +3681,12 @@ mod tests {
         });
         app.on_runtime(RuntimeEvent::ToolStarted {
             call_id: "read".into(),
-            name: "execute".into(),
+            name: "compute".into(),
             arguments: serde_json::json!({ "path": "src/main.rs" }),
         });
         app.on_runtime(RuntimeEvent::ToolCompleted {
             call_id: "read".into(),
-            name: "execute".into(),
+            name: "compute".into(),
             result: serde_json::json!({ "content": "source" }),
         });
         app.on_runtime(RuntimeEvent::ReasoningSummaryDelta {
@@ -3809,22 +3758,22 @@ mod tests {
         });
         app.on_runtime(RuntimeEvent::ToolStarted {
             call_id: "read".into(),
-            name: "execute".into(),
+            name: "compute".into(),
             arguments: serde_json::json!({ "path": "config.js" }),
         });
         app.on_runtime(RuntimeEvent::ToolCompleted {
             call_id: "read".into(),
-            name: "execute".into(),
+            name: "compute".into(),
             result: serde_json::json!({ "content": "config" }),
         });
         app.on_runtime(RuntimeEvent::ToolStarted {
             call_id: "status".into(),
-            name: "execute".into(),
+            name: "compute".into(),
             arguments: serde_json::json!({}),
         });
         app.on_runtime(RuntimeEvent::ToolCompleted {
             call_id: "status".into(),
-            name: "execute".into(),
+            name: "compute".into(),
             result: serde_json::json!({ "phi": [] }),
         });
         app.on_runtime(RuntimeEvent::CommentaryDelta {
@@ -3881,7 +3830,7 @@ mod tests {
         });
         app.on_runtime(RuntimeEvent::ToolStarted {
             call_id: "read".into(),
-            name: "execute".into(),
+            name: "compute".into(),
             arguments: serde_json::json!({ "path": "config.js" }),
         });
 
@@ -3926,14 +3875,14 @@ mod tests {
         });
         with_empty.on_runtime(RuntimeEvent::ToolStarted {
             call_id: "read".into(),
-            name: "execute".into(),
+            name: "compute".into(),
             arguments: serde_json::json!({ "path": "config.js" }),
         });
 
         let mut without_empty = app();
         without_empty.on_runtime(RuntimeEvent::ToolStarted {
             call_id: "read".into(),
-            name: "execute".into(),
+            name: "compute".into(),
             arguments: serde_json::json!({ "path": "config.js" }),
         });
 
@@ -3987,7 +3936,7 @@ mod tests {
                     "phase": "commentary", "content": "Checking."
                 }),
                 serde_json::json!({
-                    "kind": "tool_call", "call_id": "read", "name": "execute",
+                    "kind": "tool_call", "call_id": "read", "name": "compute",
                     "arguments": "{\"path\":\"config.js\"}"
                 }),
                 serde_json::json!({

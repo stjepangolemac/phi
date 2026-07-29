@@ -185,8 +185,8 @@ fn sanitize_runtime_event(event: &RuntimeEvent) -> Value {
         RuntimeEvent::ContextUpdated { .. }
         | RuntimeEvent::CatalogUpdated { .. }
         | RuntimeEvent::ActivityChanged { .. }
-        | RuntimeEvent::BackgroundStarted { .. }
-        | RuntimeEvent::BackgroundCompleted { .. } => sanitize_serialized(event),
+        | RuntimeEvent::ComputeDetached { .. }
+        | RuntimeEvent::ComputeCompleted { .. } => sanitize_serialized(event),
         RuntimeEvent::ModelDelta { content } => {
             json!({ "type": "model_delta", "content_bytes": content.len() })
         }
@@ -343,12 +343,12 @@ mod tests {
         );
         observer.runtime_event(&RuntimeEvent::ToolStarted {
             call_id: "call-1".into(),
-            name: "execute".into(),
+            name: "compute".into(),
             arguments: json!({ "token": "secret", "cmd": "cat ~/.ssh/id_rsa" }),
         });
         observer.runtime_event(&RuntimeEvent::ToolCompleted {
             call_id: "call-1".into(),
-            name: "execute".into(),
+            name: "compute".into(),
             result: json!({ "secret": "private-token" }),
         });
         observer.runtime_event(&RuntimeEvent::Finished {

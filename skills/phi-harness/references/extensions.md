@@ -17,7 +17,7 @@ Phi plugins are ordinary trusted JavaScript modules. A module default-exports a 
 
 All five metadata strings and `run` are required. Names must be unique and namespaced. Phi exposes every active capability as a frozen isolate global and includes the metadata in token-efficient model instructions.
 
-The handler context contains `signal`, `emit`, `cwd`, `phiHome`, `config`, and `models`. The `AbortSignal` is cancelled with its originating model execute call. Relative paths should resolve from `cwd`; absolute paths may use normal user access.
+The handler context contains `signal`, `emit`, `cwd`, `phiHome`, `config`, and `models`. The `AbortSignal` is cancelled with its originating computation. Capabilities may publish explicit visible text with `emit("stdout", text)` or `emit("stderr", text)`; Phi retains a rolling 64 KiB total per invocation across both channels. Relative paths should resolve from `cwd`; absolute paths may use normal user access.
 
 ## Provider and model
 
@@ -42,11 +42,11 @@ Provider output is normalized:
 
 - `output`: final text.
 - `turnComplete`: true only when the model emits an explicit final-answer message.
-- `toolCalls`: `{callId,name,arguments}` entries. The initial runtime accepts only `execute`.
+- `toolCalls`: `{callId,name,arguments}` entries. The runtime accepts exactly `compute`, `compute_poll`, and `compute_cancel`.
 - `messages`: durable normalized assistant messages and opaque provider items needed on later requests.
 - `usage`: provider token counters when available.
 
-Provider stream event names are `model_delta`, `commentary_started`, `commentary_delta`, `reasoning_delta`, and `retry_status`. A commentary-only response does not end the turn; the runtime requests the next provider response. `retry_status` carries bounded retry progress for the activity indicator. Plugins cannot emit top-level tool lifecycle events; the only model-facing tool is `execute`.
+Provider stream event names are `model_delta`, `commentary_started`, `commentary_delta`, `reasoning_delta`, and `retry_status`. A commentary-only response does not end the turn; the runtime requests the next provider response. `retry_status` carries bounded retry progress for the activity indicator. Plugins cannot emit top-level tool lifecycle events; the three model-facing lifecycle tools are core-owned.
 
 Phi itself emits `capability_started` and `capability_completed` around every isolate capability call. These drive the live TUI action list and do not require plugin instrumentation.
 
@@ -68,4 +68,4 @@ cancel   {type:"cancel", version, id}
 
 Methods are `initialize`, `reload`, `provider.generate`, and `capability.call`. IDs allow concurrent operations. Stdout is protocol-only; plugin console output is redirected to stderr.
 
-The model-facing `execute` input is `{code: string}`. `code` is always JavaScript parsed as the statements of an async function body, never shell syntax. JavaScript calls `process.exec({ command, backgroundAfterMs? })` when it needs a shell. Commands background after 3000ms by default; zero backgrounds immediately. `process.poll` waits up to 5000ms by default and reads incremental output; the agent can set `waitMs`, including zero for an immediate check. `process.kill` terminates a job. Syntax errors, imports, missing globals, rejected capability promises, cancellation, and non-JSON-compatible return values become execute errors.
+The model-facing `compute` input is `{code: string, detachAfterMs?: non-negative integer}`. Code is always JavaScript parsed as an async function body, never shell syntax. Omission waits to completion, zero detaches immediately, and a positive value waits up to that threshold. JavaScript calls the direct frozen `exec({ command, stdin?, label? })` global for shell work; there is no `process` global. `compute_poll` checks immediately by default, can wait for `waitMs`, and can select a lossy UTF-8-safe byte tail for one capability invocation. `compute_cancel` propagates cancellation and returns terminal status. Jobs are in-memory and session-scoped.

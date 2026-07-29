@@ -47,7 +47,7 @@ async fn main() -> Result<()> {
     let startup_ms = started.elapsed().as_secs_f64() * 1_000.0;
     let registry = host.registry().clone();
     let direct_schema = serde_json::to_vec(&registry.capabilities)?.len();
-    let execute_schema = br#"{"name":"execute","description":"Run a JavaScript async function body.","parameters":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}}"#.len();
+    let compute_schema = br#"{"name":"compute","description":"Run a JavaScript async function body.","parameters":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}}"#.len();
     let path = cwd.join("README.md").display().to_string();
 
     let direct_atomic_started = Instant::now();
@@ -102,7 +102,7 @@ async fn main() -> Result<()> {
         },
         "promptSchemaTokensEstimated": {
             "directCapabilities": tokens(direct_schema),
-            "codeModeExecute": tokens(execute_schema)
+            "codeModeCompute": tokens(compute_schema)
         },
         "atomic": {
             "direct": {
@@ -115,7 +115,7 @@ async fn main() -> Result<()> {
                 "completionRate": 1.0,
                 "retries": 0,
                 "latencyMs": code_atomic_ms,
-                "totalContextTokensEstimated": tokens(execute_schema + code_atomic.len() + serde_json::to_vec(&isolated_atomic)?.len())
+                "totalContextTokensEstimated": tokens(compute_schema + code_atomic.len() + serde_json::to_vec(&isolated_atomic)?.len())
             }
         },
         "fanout": {
@@ -130,7 +130,7 @@ async fn main() -> Result<()> {
                 "completionRate": 1.0,
                 "retries": 0,
                 "latencyMs": code_fanout_ms,
-                "totalContextTokensEstimated": tokens(execute_schema + code_fanout.len() + serde_json::to_vec(&isolated_fanout)?.len())
+                "totalContextTokensEstimated": tokens(compute_schema + code_fanout.len() + serde_json::to_vec(&isolated_fanout)?.len())
             }
         },
         "notes": [

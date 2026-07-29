@@ -1,17 +1,18 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     io::Write,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
 use include_dir::{Dir, DirEntry, include_dir};
-use phi_js::{ExecutionEvent, HostEvent, HostNotification, PluginHost, Registry};
+use phi_js::{ExecutionEvent, HostEvent, PluginHost, Registry};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -21,7 +22,68 @@ pub use observability::Observability;
 pub use phi_core::session::SessionInfo;
 pub use phi_protocol::{CommandInvocation, CommandSpec, ModelSpec, PickerOptionSpec};
 
-const MAX_EXECUTE_OUTPUT_BYTES: usize = 64 * 1024;
+const MAX_COMPUTE_OUTPUT_BYTES: usize = 64 * 1024;
+const MAX_CAPABILITY_OUTPUT_BYTES: usize = 64 * 1024;
+const DEFAULT_CAPABILITY_OUTPUT_BYTES: usize = 4096;
+const MAX_REQUESTED_CAPABILITY_OUTPUT_BYTES: usize = 60 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ComputeStatus {
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl ComputeStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum OutputChannel {
+    Stdout,
+    Stderr,
+}
+
+struct OutputChunk {
+    channel: OutputChannel,
+    data: String,
+}
+
+struct CapabilityInvocation {
+    id: String,
+    name: String,
+    label: String,
+    started: Instant,
+    duration_ms: Option<u64>,
+    status: &'static str,
+    output: VecDeque<OutputChunk>,
+    output_bytes: usize,
+    overwritten: bool,
+}
+
+struct ComputeJobState {
+    status: ComputeStatus,
+    result: Option<Value>,
+    error: Option<String>,
+    capabilities: Vec<CapabilityInvocation>,
+}
+
+struct ComputeJob {
+    id: String,
+    execution_id: String,
+    started: Instant,
+    cancellation: CancellationToken,
+    state: Mutex<ComputeJobState>,
+    changed: Notify,
+}
 
 #[derive(Clone)]
 pub struct RunOptions {
@@ -100,15 +162,11 @@ pub enum RuntimeEvent {
         duration_ms: u64,
         error: Option<String>,
     },
-    BackgroundStarted {
+    ComputeDetached {
         job_id: String,
-        command: String,
     },
-    BackgroundCompleted {
+    ComputeCompleted {
         job_id: String,
-        command: String,
-        success: bool,
-        exit_code: i64,
     },
     Finished {
         content: String,
@@ -674,9 +732,10 @@ async fn run(
     let home = home_for_config(&options.config_path)?;
     initialize_at(&home)?;
     let (host, mut registry) = plugin_host(&options).await?;
-    let mut host_notifications = host.subscribe_notifications();
-    let mut background_jobs = HashSet::new();
-    let mut background_messages = Vec::new();
+    let jobs: HashMap<String, Arc<ComputeJob>> = HashMap::new();
+    let jobs = Arc::new(Mutex::new(jobs));
+    let (compute_done_tx, mut compute_done_rx) = mpsc::unbounded_channel::<String>();
+    let mut detached_jobs = HashSet::new();
     if let Some(name) = registry
         .capabilities
         .iter()
@@ -690,7 +749,7 @@ async fn run(
         signature: "phi.session()".into(),
         description: "Inspect the active durable session and model selection.".into(),
         returns: "{ id, cwd, model, reasoning, serviceTier }.".into(),
-        errors: "Does not fail during an active execute call.".into(),
+        errors: "Does not fail during an active compute call.".into(),
     });
     registry.capabilities.push(phi_js::CapabilitySpec {
         name: "agent.run".into(),
@@ -739,19 +798,16 @@ async fn run(
         if cancellation.is_cancelled() {
             bail!("cancelled");
         }
-        while let Ok(notification) = host_notifications.try_recv() {
-            let _ = record_background_notification(
-                notification,
-                session.id(),
-                &mut background_jobs,
-                &mut background_messages,
-                &session,
-                events,
-            )?;
-        }
-        if !background_messages.is_empty() {
-            state.messages.append(&mut background_messages);
-            session.save_state(&serde_json::to_string(&state)?)?;
+        while let Ok(job_id) = compute_done_rx.try_recv() {
+            if detached_jobs.remove(&job_id) {
+                send(
+                    events,
+                    RuntimeEvent::ComputeCompleted {
+                        job_id: job_id.clone(),
+                    },
+                )?;
+                state.messages.push(compute_completion_message(&job_id));
+            }
         }
         let mut stream = host
             .request_events(
@@ -846,14 +902,9 @@ async fn run(
                     content: provider.output,
                 },
             )?;
-            if background_jobs.is_empty() {
+            if detached_jobs.is_empty() {
                 return Ok(());
             }
-
-            // Keep this run (and its host notification subscription) alive after
-            // the model turn finishes. The TUI deliberately retains the Handle
-            // while background jobs exist, so late process notifications must be
-            // delivered through the same event channel.
             let mut deferred_steering = Vec::new();
             loop {
                 tokio::select! {
@@ -870,21 +921,10 @@ async fn run(
                         // queued and inject them with the completion continuation.
                         deferred_steering.extend(messages);
                     }
-                    notification = host_notifications.recv() => {
-                        let notification = match notification {
-                            Ok(notification) => notification,
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
-                        };
-                        let outcome = record_background_notification(
-                            notification,
-                            session.id(),
-                            &mut background_jobs,
-                            &mut background_messages,
-                            &session,
-                            events,
-                        )?;
-                        if outcome == BackgroundNotificationOutcome::Completed {
+                    completed = compute_done_rx.recv() => {
+                        let Some(job_id) = completed else { return Ok(()); };
+                        if detached_jobs.remove(&job_id) {
+                            send(events, RuntimeEvent::ComputeCompleted { job_id: job_id.clone() })?;
                             if !deferred_steering.is_empty() {
                                 send(
                                     events,
@@ -896,7 +936,7 @@ async fn run(
                                     append_user_message(&session, &mut state, events, content)?;
                                 }
                             }
-                            state.messages.append(&mut background_messages);
+                            state.messages.push(compute_completion_message(&job_id));
                             session.save_state(&serde_json::to_string(&state)?)?;
                             send(
                                 events,
@@ -906,140 +946,58 @@ async fn run(
                             )?;
                             break;
                         }
-                        if !background_messages.is_empty() {
-                            state.messages.append(&mut background_messages);
-                            session.save_state(&serde_json::to_string(&state)?)?;
-                        }
                     }
                 }
             }
             continue;
         }
         for call in provider.tool_calls {
-            if call.name != "execute" {
-                bail!("provider requested unsupported tool: {}", call.name);
-            }
-            let arguments: Value = serde_json::from_str(&call.arguments)
-                .with_context(|| format!("execute {} has invalid arguments", call.call_id))?;
-            let code = arguments["code"]
-                .as_str()
-                .context("execute requires a string code field")?;
+            let arguments = serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::Null);
             let started = RuntimeEvent::ToolStarted {
                 call_id: call.call_id.clone(),
-                name: "execute".into(),
+                name: call.name.clone(),
                 arguments: arguments.clone(),
             };
             session.append(&started)?;
             send(events, started)?;
-            let (capability_events_tx, mut capability_events_rx) = mpsc::unbounded_channel();
-            let child_host = Arc::clone(&host);
-            let child_registry = registry.clone();
-            let child_workspace = options.workspace.clone();
-            let child_model = state.model.clone();
-            let child_reasoning = state.reasoning.clone();
-            let child_service_tier = state.service_tier.clone();
-            let child_cancellation = cancellation.clone();
-            let child_observer = options.observability.clone();
-            let parent_session_id = session.id().to_owned();
-            let core_handler: phi_js::CoreCapabilityHandler = Arc::new(move |name, arguments| {
-                let host = Arc::clone(&child_host);
-                let registry = child_registry.clone();
-                let workspace = child_workspace.clone();
-                let model = child_model.clone();
-                let reasoning = child_reasoning.clone();
-                let service_tier = child_service_tier.clone();
-                let cancellation = child_cancellation.clone();
-                let observer = child_observer.clone();
-                let parent_session_id = parent_session_id.clone();
-                Box::pin(async move {
-                    if name != "agent.run" {
-                        return Err(agent_error(
-                            "recursive_call",
-                            "subagents cannot spawn subagents",
-                        ));
-                    }
-                    run_child_agent(
-                        host,
-                        registry,
-                        workspace,
-                        model,
-                        reasoning,
-                        service_tier,
-                        arguments,
-                        &cancellation,
-                        observer,
-                        &parent_session_id,
-                    )
-                    .await
-                })
-            });
-            let mut execution = Box::pin(phi_js::execute_with_dispatcher(
+            let result = handle_compute_tool(
+                &call.name,
+                arguments,
                 Arc::clone(&host),
-                &registry.capabilities,
-                HashMap::from([(
-                    "phi.session".into(),
-                    json!({
-                        "id": session.id(),
-                        "cwd": options.workspace,
-                        "model": state.model,
-                        "reasoning": state.reasoning,
-                        "serviceTier": state.service_tier,
-                    }),
-                )]),
-                code,
+                &registry,
+                &options,
+                &state,
+                session.id(),
+                &call.call_id,
                 cancellation,
-                Some(capability_events_tx),
-                Some(core_handler),
-            ));
-            let mut execution_capabilities = Vec::new();
-            let execution_result = loop {
-                tokio::select! {
-                    result = &mut execution => break result,
-                    Some(event) = capability_events_rx.recv() => {
-                        record_execution_capability(&event, &mut execution_capabilities);
-                        record_execution_event(
-                            event,
-                            &call.call_id,
-                            &session,
-                            &mut state,
-                            events,
-                        )?;
-                    }
-                    notification = host_notifications.recv() => {
-                        if let Ok(notification) = notification {
-                            let _ = record_background_notification(
-                                notification,
-                                session.id(),
-                                &mut background_jobs,
-                                &mut background_messages,
-                                &session,
-                                events,
-                            )?;
-                        }
-                    }
-                }
-            };
-            while let Ok(event) = capability_events_rx.try_recv() {
-                record_execution_capability(&event, &mut execution_capabilities);
-                record_execution_event(event, &call.call_id, &session, &mut state, events)?;
+                Arc::clone(&jobs),
+                compute_done_tx.clone(),
+                events.clone(),
+            )
+            .await;
+            if result["status"] == "running"
+                && let Some(job_id) = result["jobId"].as_str()
+            {
+                detached_jobs.insert(job_id.to_owned());
+                send(
+                    events,
+                    RuntimeEvent::ComputeDetached {
+                        job_id: job_id.to_owned(),
+                    },
+                )?;
             }
-            let result = match execution_result {
-                Ok(value) => value,
-                Err(_) if cancellation.is_cancelled() => bail!("cancelled"),
-                Err(error) => json!({ "error": format!("{error:#}") }),
-            };
-            let (result, text) = limit_execute_output(result, &execution_capabilities)?;
+            let (result, text) = limit_compute_output(result, &[])?;
             send(
                 events,
                 RuntimeEvent::ToolOutput {
                     call_id: call.call_id.clone(),
-                    name: "execute".into(),
+                    name: call.name.clone(),
                     content: text.clone(),
                 },
             )?;
             let completed = RuntimeEvent::ToolCompleted {
                 call_id: call.call_id.clone(),
-                name: "execute".into(),
+                name: call.name.clone(),
                 result: result.clone(),
             };
             session.append(&completed)?;
@@ -1047,7 +1005,7 @@ async fn run(
             state.messages.push(json!({
                 "kind": "tool_result",
                 "call_id": call.call_id,
-                "name": "execute",
+                "name": call.name,
                 "content": text,
             }));
         }
@@ -1065,6 +1023,569 @@ async fn run(
         }
         session.save_state(&serde_json::to_string(&state)?)?;
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_compute_tool(
+    name: &str,
+    arguments: Value,
+    host: Arc<PluginHost>,
+    registry: &Registry,
+    options: &RunOptions,
+    state: &SessionState,
+    session_id: &str,
+    execution_id: &str,
+    parent_cancellation: &CancellationToken,
+    jobs: Arc<Mutex<HashMap<String, Arc<ComputeJob>>>>,
+    completed: mpsc::UnboundedSender<String>,
+    runtime_events: mpsc::UnboundedSender<RuntimeEvent>,
+) -> Value {
+    let Some(arguments) = arguments.as_object() else {
+        return compute_error("invalid_arguments", "arguments must be an object");
+    };
+    match name {
+        "compute" => {
+            if !has_only(arguments, &["code", "detachAfterMs"]) {
+                return compute_error("invalid_arguments", "compute has unknown options");
+            }
+            let Some(code) = arguments.get("code").and_then(Value::as_str) else {
+                return compute_error("invalid_arguments", "code must be a string");
+            };
+            let detach_after_ms = match optional_nonnegative(arguments.get("detachAfterMs")) {
+                Ok(value) => value,
+                Err(message) => return compute_error("invalid_arguments", message),
+            };
+            let cancellation = parent_cancellation.child_token();
+            let job = Arc::new(ComputeJob {
+                id: format!("compute-{}", Uuid::new_v4()),
+                execution_id: execution_id.to_owned(),
+                started: Instant::now(),
+                cancellation,
+                state: Mutex::new(ComputeJobState {
+                    status: ComputeStatus::Running,
+                    result: None,
+                    error: None,
+                    capabilities: Vec::new(),
+                }),
+                changed: Notify::new(),
+            });
+            jobs.lock().await.insert(job.id.clone(), Arc::clone(&job));
+            spawn_compute(
+                Arc::clone(&job),
+                host,
+                registry.clone(),
+                options.clone(),
+                state.clone(),
+                session_id.to_owned(),
+                code.to_owned(),
+                completed,
+                runtime_events,
+            );
+            match detach_after_ms {
+                Some(0) => {}
+                Some(wait) => wait_for_job(&job, Some(Duration::from_millis(wait))).await,
+                None => wait_for_job(&job, None).await,
+            }
+            let snapshot = job_snapshot(&job, None).await;
+            match snapshot["status"].as_str() {
+                Some("completed") => snapshot.get("result").cloned().unwrap_or(Value::Null),
+                Some("failed") => compute_error(
+                    "compute_failed",
+                    snapshot["error"].as_str().unwrap_or("computation failed"),
+                ),
+                Some("cancelled") => compute_error("cancelled", "computation was cancelled"),
+                _ => snapshot,
+            }
+        }
+        "compute_poll" => {
+            if !has_only(arguments, &["jobId", "waitMs", "output"]) {
+                return compute_error("invalid_arguments", "compute_poll has unknown options");
+            }
+            let Some(job_id) = arguments
+                .get("jobId")
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+            else {
+                return compute_error("invalid_arguments", "jobId must be a non-empty string");
+            };
+            let wait_ms = match optional_nonnegative(arguments.get("waitMs")) {
+                Ok(value) => value.unwrap_or(0),
+                Err(message) => return compute_error("invalid_arguments", message),
+            };
+            let output = match parse_output_request(arguments.get("output")) {
+                Ok(value) => value,
+                Err(message) => return compute_error("invalid_arguments", message),
+            };
+            let Some(job) = jobs.lock().await.get(job_id).cloned() else {
+                return compute_error("job_not_found", "unknown compute job");
+            };
+            if wait_ms > 0 {
+                wait_for_job(&job, Some(Duration::from_millis(wait_ms))).await;
+            }
+            job_snapshot(&job, output).await
+        }
+        "compute_cancel" => {
+            if !has_only(arguments, &["jobId"]) {
+                return compute_error("invalid_arguments", "compute_cancel has unknown options");
+            }
+            let Some(job_id) = arguments
+                .get("jobId")
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+            else {
+                return compute_error("invalid_arguments", "jobId must be a non-empty string");
+            };
+            let Some(job) = jobs.lock().await.get(job_id).cloned() else {
+                return compute_error("job_not_found", "unknown compute job");
+            };
+            if job.state.lock().await.status == ComputeStatus::Running {
+                job.cancellation.cancel();
+                wait_for_job(&job, None).await;
+            }
+            job_snapshot(&job, None).await
+        }
+        _ => compute_error("unsupported_tool", "provider requested an unsupported tool"),
+    }
+}
+
+fn has_only(arguments: &serde_json::Map<String, Value>, allowed: &[&str]) -> bool {
+    arguments.keys().all(|key| allowed.contains(&key.as_str()))
+}
+
+fn optional_nonnegative(value: Option<&Value>) -> std::result::Result<Option<u64>, &'static str> {
+    match value {
+        None => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .map(Some)
+            .ok_or("value must be a non-negative integer"),
+    }
+}
+
+fn parse_output_request(
+    value: Option<&Value>,
+) -> std::result::Result<Option<(String, usize)>, &'static str> {
+    let Some(value) = value else { return Ok(None) };
+    let Some(output) = value.as_object() else {
+        return Err("output must be an object");
+    };
+    if !has_only(output, &["capabilityId", "bytes"]) {
+        return Err("output has unknown options");
+    }
+    let Some(id) = output
+        .get("capabilityId")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+    else {
+        return Err("output.capabilityId must be a non-empty string");
+    };
+    let bytes = match output.get("bytes") {
+        None => DEFAULT_CAPABILITY_OUTPUT_BYTES,
+        Some(value) => value
+            .as_u64()
+            .and_then(|value| usize::try_from(value).ok())
+            .filter(|value| *value > 0)
+            .ok_or("output.bytes must be a positive integer")?,
+    };
+    Ok(Some((
+        id.to_owned(),
+        bytes.min(MAX_REQUESTED_CAPABILITY_OUTPUT_BYTES),
+    )))
+}
+
+fn compute_error(code: &str, message: impl std::fmt::Display) -> Value {
+    json!({ "error": { "code": code, "message": message.to_string() } })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_compute(
+    job: Arc<ComputeJob>,
+    host: Arc<PluginHost>,
+    registry: Registry,
+    options: RunOptions,
+    state: SessionState,
+    session_id: String,
+    code: String,
+    completed: mpsc::UnboundedSender<String>,
+    runtime_events: mpsc::UnboundedSender<RuntimeEvent>,
+) {
+    let session_log = home_for_config(&options.config_path)
+        .ok()
+        .and_then(|home| phi_core::session::Session::open(&home.sessions(), &session_id).ok());
+    tokio::task::spawn_local(async move {
+        let (capability_tx, mut capability_rx) = mpsc::unbounded_channel();
+        let child_host = Arc::clone(&host);
+        let child_registry = registry.clone();
+        let child_workspace = options.workspace.clone();
+        let child_model = state.model.clone();
+        let child_reasoning = state.reasoning.clone();
+        let child_service_tier = state.service_tier.clone();
+        let child_cancellation = job.cancellation.clone();
+        let child_observer = options.observability.clone();
+        let parent_session_id = session_id.clone();
+        let core_handler: phi_js::CoreCapabilityHandler = Arc::new(move |name, arguments, emit| {
+            let host = Arc::clone(&child_host);
+            let registry = child_registry.clone();
+            let workspace = child_workspace.clone();
+            let model = child_model.clone();
+            let reasoning = child_reasoning.clone();
+            let service_tier = child_service_tier.clone();
+            let cancellation = child_cancellation.clone();
+            let observer = child_observer.clone();
+            let parent_session_id = parent_session_id.clone();
+            Box::pin(async move {
+                if name != "agent.run" {
+                    return Err(agent_error(
+                        "recursive_call",
+                        "subagents cannot spawn subagents",
+                    ));
+                }
+                run_child_agent(
+                    host,
+                    registry,
+                    workspace,
+                    model,
+                    reasoning,
+                    service_tier,
+                    arguments,
+                    &cancellation,
+                    observer,
+                    &parent_session_id,
+                    Some(emit),
+                )
+                .await
+            })
+        });
+        let core_values = HashMap::from([(
+            "phi.session".into(),
+            json!({
+                "id": session_id, "cwd": options.workspace, "model": state.model,
+                "reasoning": state.reasoning, "serviceTier": state.service_tier,
+            }),
+        )]);
+        let execution_host = Arc::clone(&host);
+        let execution_capabilities = registry.capabilities.clone();
+        let execution_cancellation = job.cancellation.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let mut execution = tokio::task::spawn_blocking(move || {
+            runtime.block_on(phi_js::execute_with_dispatcher(
+                execution_host,
+                &execution_capabilities,
+                core_values,
+                &code,
+                &execution_cancellation,
+                Some(capability_tx),
+                Some(core_handler),
+            ))
+        });
+        let result = loop {
+            tokio::select! {
+                result = &mut execution => break result
+                    .context("compute worker stopped")
+                    .and_then(|result| result),
+                Some(event) = capability_rx.recv() => update_job_capability(&job, &event, &runtime_events, session_log.as_ref()).await,
+            }
+        };
+        while let Ok(event) = capability_rx.try_recv() {
+            update_job_capability(&job, &event, &runtime_events, session_log.as_ref()).await;
+        }
+        let mut forced_completions = Vec::new();
+        let mut inner = job.state.lock().await;
+        if job.cancellation.is_cancelled() {
+            inner.status = ComputeStatus::Cancelled;
+            inner.error = Some("computation was cancelled".into());
+            for capability in &mut inner.capabilities {
+                if capability.status == "running" {
+                    capability.status = "cancelled";
+                    capability.duration_ms = Some(
+                        capability
+                            .started
+                            .elapsed()
+                            .as_millis()
+                            .min(u128::from(u64::MAX)) as u64,
+                    );
+                    forced_completions.push((
+                        capability.id.clone(),
+                        capability.name.clone(),
+                        capability.duration_ms.unwrap_or(0),
+                        Some("cancelled".to_owned()),
+                    ));
+                }
+            }
+        } else {
+            match result {
+                Ok(value) => {
+                    let (value, _) = limit_compute_output(value, &[]).unwrap_or_else(|error| {
+                        (compute_error("serialization_failed", error), String::new())
+                    });
+                    inner.status = ComputeStatus::Completed;
+                    inner.result = Some(value);
+                }
+                Err(error) => {
+                    inner.status = ComputeStatus::Failed;
+                    inner.error = Some(compact_inline(&format!("{error:#}"), 1024));
+                    for capability in &mut inner.capabilities {
+                        if capability.status == "running" {
+                            capability.status = "failed";
+                            capability.duration_ms = Some(
+                                capability
+                                    .started
+                                    .elapsed()
+                                    .as_millis()
+                                    .min(u128::from(u64::MAX))
+                                    as u64,
+                            );
+                            forced_completions.push((
+                                capability.id.clone(),
+                                capability.name.clone(),
+                                capability.duration_ms.unwrap_or(0),
+                                Some("computation failed".to_owned()),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        drop(inner);
+        for (call_id, name, duration_ms, error) in forced_completions {
+            let event = RuntimeEvent::CapabilityCompleted {
+                execution_id: job.execution_id.clone(),
+                call_id,
+                name,
+                duration_ms,
+                error,
+            };
+            if let Some(session) = &session_log {
+                let _ = session.append(&event);
+            }
+            let _ = runtime_events.send(event);
+        }
+        job.changed.notify_waiters();
+        let _ = completed.send(job.id.clone());
+    });
+}
+
+async fn update_job_capability(
+    job: &ComputeJob,
+    event: &ExecutionEvent,
+    runtime_events: &mpsc::UnboundedSender<RuntimeEvent>,
+    session: Option<&phi_core::session::Session>,
+) {
+    let mut state = job.state.lock().await;
+    match event {
+        ExecutionEvent::CapabilityStarted {
+            call_id,
+            name,
+            arguments,
+        } => {
+            let visible_name = visible_capability_name(name);
+            let label = capability_label(visible_name, arguments);
+            state.capabilities.push(CapabilityInvocation {
+                id: call_id.clone(),
+                name: visible_name.into(),
+                label: label.clone(),
+                started: Instant::now(),
+                duration_ms: None,
+                status: "running",
+                output: VecDeque::new(),
+                output_bytes: 0,
+                overwritten: false,
+            });
+            let event = RuntimeEvent::CapabilityStarted {
+                execution_id: job.execution_id.clone(),
+                call_id: call_id.clone(),
+                name: visible_name.into(),
+                label,
+            };
+            if let Some(session) = session {
+                let _ = session.append(&event);
+            }
+            let _ = runtime_events.send(event);
+        }
+        ExecutionEvent::CapabilityCompleted {
+            call_id,
+            name,
+            duration_ms,
+            error,
+        } => {
+            if let Some(capability) = state
+                .capabilities
+                .iter_mut()
+                .find(|value| value.id == *call_id)
+            {
+                capability.duration_ms = Some(*duration_ms);
+                capability.status = if job.cancellation.is_cancelled() {
+                    "cancelled"
+                } else if error.is_some() {
+                    "failed"
+                } else {
+                    "completed"
+                };
+            }
+            let event = RuntimeEvent::CapabilityCompleted {
+                execution_id: job.execution_id.clone(),
+                call_id: call_id.clone(),
+                name: visible_capability_name(name).into(),
+                duration_ms: *duration_ms,
+                error: error.as_ref().map(|value| compact_inline(value, 240)),
+            };
+            if let Some(session) = session {
+                let _ = session.append(&event);
+            }
+            let _ = runtime_events.send(event);
+        }
+        ExecutionEvent::CapabilityOutput {
+            call_id,
+            channel,
+            data,
+        } => {
+            if let Some(capability) = state
+                .capabilities
+                .iter_mut()
+                .find(|value| value.id == *call_id)
+            {
+                push_capability_output(capability, channel, data);
+            }
+        }
+    }
+    drop(state);
+    job.changed.notify_waiters();
+}
+
+fn push_capability_output(capability: &mut CapabilityInvocation, channel: &str, data: &str) {
+    if data.is_empty() {
+        return;
+    }
+    let channel = if channel == "stderr" {
+        OutputChannel::Stderr
+    } else {
+        OutputChannel::Stdout
+    };
+    capability.output.push_back(OutputChunk {
+        channel,
+        data: data.to_owned(),
+    });
+    capability.output_bytes += data.len();
+    while capability.output_bytes > MAX_CAPABILITY_OUTPUT_BYTES {
+        let excess = capability.output_bytes - MAX_CAPABILITY_OUTPUT_BYTES;
+        let Some(front) = capability.output.front_mut() else {
+            break;
+        };
+        if front.data.len() <= excess {
+            capability.output_bytes -= front.data.len();
+            capability.output.pop_front();
+        } else {
+            let split = utf8_prefix_at_least(&front.data, excess);
+            front.data.drain(..split);
+            capability.output_bytes -= split;
+        }
+        capability.overwritten = true;
+    }
+}
+
+fn utf8_prefix_at_least(value: &str, bytes: usize) -> usize {
+    let mut index = bytes.min(value.len());
+    while index < value.len() && !value.is_char_boundary(index) {
+        index += 1;
+    }
+    index
+}
+
+fn utf8_suffix_at_most(value: &str, bytes: usize) -> &str {
+    let mut index = value.len().saturating_sub(bytes);
+    while index < value.len() && !value.is_char_boundary(index) {
+        index += 1;
+    }
+    &value[index..]
+}
+
+async fn wait_for_job(job: &ComputeJob, timeout: Option<Duration>) {
+    let wait = async {
+        loop {
+            let notified = job.changed.notified();
+            if job.state.lock().await.status != ComputeStatus::Running {
+                break;
+            }
+            notified.await;
+        }
+    };
+    if let Some(timeout) = timeout {
+        let _ = tokio::time::timeout(timeout, wait).await;
+    } else {
+        wait.await;
+    }
+}
+
+async fn job_snapshot(job: &ComputeJob, output: Option<(String, usize)>) -> Value {
+    let state = job.state.lock().await;
+    let mut visible = state
+        .capabilities
+        .iter()
+        .filter(|capability| capability.status == "running")
+        .collect::<Vec<_>>();
+    for capability in state.capabilities.iter().rev() {
+        if visible.len() >= 64 {
+            break;
+        }
+        if capability.status != "running" {
+            visible.push(capability);
+        }
+    }
+    visible.sort_by_key(|capability| capability.started);
+    let capabilities = visible.into_iter().map(|capability| json!({
+        "id": capability.id, "name": capability.name, "label": capability.label, "status": capability.status,
+        "durationMs": capability.duration_ms.unwrap_or_else(|| capability.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64),
+    })).collect::<Vec<_>>();
+    let mut snapshot = json!({
+        "jobId": job.id, "status": state.status.as_str(),
+        "durationMs": job.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+        "capabilities": capabilities,
+    });
+    if let Some(result) = &state.result {
+        snapshot["result"] = result.clone();
+    }
+    if let Some(error) = &state.error {
+        snapshot["error"] = Value::String(error.clone());
+    }
+    if let Some((id, bytes)) = output {
+        let Some(capability) = state.capabilities.iter().find(|value| value.id == id) else {
+            return compute_error("capability_not_found", "unknown capability invocation");
+        };
+        let base_bytes =
+            serde_json::to_vec(&snapshot).map_or(MAX_COMPUTE_OUTPUT_BYTES, |value| value.len());
+        let selection_limit =
+            MAX_COMPUTE_OUTPUT_BYTES.saturating_sub(base_bytes.saturating_add(512));
+        let selection_bytes = bytes.min(selection_limit);
+        let mut remaining = selection_bytes;
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        for chunk in capability.output.iter().rev() {
+            if remaining == 0 {
+                break;
+            }
+            let selected = utf8_suffix_at_most(&chunk.data, remaining);
+            remaining = remaining.saturating_sub(selected.len());
+            match chunk.channel {
+                OutputChannel::Stdout => stdout.push(selected),
+                OutputChannel::Stderr => stderr.push(selected),
+            }
+        }
+        stdout.reverse();
+        stderr.reverse();
+        let selected_bytes = selection_bytes - remaining;
+        snapshot["output"] = json!({
+            "capabilityId": capability.id, "stdout": stdout.concat(), "stderr": stderr.concat(),
+            "overwritten": capability.overwritten, "omitted": capability.output_bytes > selected_bytes,
+            "retainedBytes": capability.output_bytes, "selectedBytes": selected_bytes,
+            "requestedBytes": bytes, "requestCapped": selection_bytes < bytes,
+        });
+    }
+    snapshot
+}
+
+fn compute_completion_message(job_id: &str) -> Value {
+    json!({ "kind": "notification", "name": "compute.completed",
+        "content": format!("Compute job {job_id} reached a terminal state. Call compute_poll with its jobId.") })
 }
 
 fn append_user_message(
@@ -1144,6 +1665,7 @@ async fn run_child_agent(
     cancellation: &CancellationToken,
     observer: Option<Observability>,
     parent_session_id: &str,
+    output: Option<phi_js::CapabilityEmitter>,
 ) -> std::result::Result<Value, String> {
     let request = parse_child_request(arguments)?;
     registry
@@ -1184,8 +1706,12 @@ async fn run_child_agent(
         request.prompt,
         request.output.as_ref(),
         cancellation,
+        output.as_ref(),
     )
     .await;
+    if let (Err(error), Some(output)) = (&result, &output) {
+        output("stderr", format!("{error}\n"));
+    }
     if let Some(observer) = &observer {
         observer.record(
             "agent.child_completed",
@@ -1213,6 +1739,7 @@ async fn child_agent_loop(
     prompt: String,
     output_schema: Option<&Value>,
     cancellation: &CancellationToken,
+    output: Option<&phi_js::CapabilityEmitter>,
 ) -> std::result::Result<Value, String> {
     let mut messages = vec![json!({
         "kind": "message",
@@ -1248,7 +1775,13 @@ async fn child_agent_loop(
             })?;
             match event {
                 Err(message) => return Err(classify_child_error(message, cancellation)),
-                Ok(HostEvent::Event { .. }) => {}
+                Ok(HostEvent::Event { name, value }) => {
+                    if matches!(name.as_str(), "commentary_delta" | "model_delta")
+                        && let (Some(output), Some(text)) = (output, value.as_str())
+                    {
+                        output("stdout", text.to_owned());
+                    }
+                }
                 Ok(HostEvent::Result(value)) => {
                     break serde_json::from_value::<ProviderResult>(value).map_err(|error| {
                         agent_error(
@@ -1287,7 +1820,7 @@ async fn child_agent_loop(
             };
         }
         for call in provider.tool_calls {
-            if call.name != "execute" {
+            if call.name != "compute" {
                 return Err(agent_error(
                     "provider_failure",
                     format!("provider requested unsupported tool: {}", call.name),
@@ -1296,11 +1829,11 @@ async fn child_agent_loop(
             let arguments: Value = serde_json::from_str(&call.arguments).map_err(|error| {
                 agent_error(
                     "provider_failure",
-                    format!("invalid execute arguments: {error}"),
+                    format!("invalid compute arguments: {error}"),
                 )
             })?;
             let code = arguments["code"].as_str().ok_or_else(|| {
-                agent_error("provider_failure", "execute requires a string code field")
+                agent_error("provider_failure", "compute requires a string code field")
             })?;
             let core_values = HashMap::from([(
                 "phi.session".into(),
@@ -1327,12 +1860,12 @@ async fn child_agent_loop(
                 }
                 Err(error) => json!({ "error": format!("{error:#}") }),
             };
-            let (_, text) = limit_execute_output(value, &[])
+            let (_, text) = limit_compute_output(value, &[])
                 .map_err(|error| agent_error("provider_failure", format!("{error:#}")))?;
             messages.push(json!({
                 "kind": "tool_result",
                 "call_id": call.call_id,
-                "name": "execute",
+                "name": "compute",
                 "content": text,
             }));
         }
@@ -1730,14 +2263,14 @@ fn system_prompt(registry: &Registry) -> String {
         )
     };
     format!(
-        "You are Phi, a code-mode agent. Your only tool is `execute({{code}})`. \
-`code` must contain JavaScript statements forming an async function body, never shell syntax. \
+        "You are Phi, a code-mode agent. Your tools are `compute`, `compute_poll`, and `compute_cancel`. \
+Compute code must contain JavaScript statements forming an async function body, never shell syntax. \
 Keep working until the user's objective is complete. Send progress as commentary. Emit a final \
 answer only when the objective is complete or a concrete blocker requires user input. Do not \
-launch another agent harness, including Codex or Phi, through `process.exec` to delegate the task. \
+launch another agent harness, including Codex or Phi, through `exec` to delegate the task. \
 Use the frozen global APIs below for every external action. For example, call \
 `await web.search({{query: \"...\"}})` for web search or \
-`await process.exec({{command: \"...\"}})` when JavaScript needs to run a shell command. \
+`await exec({{command: \"...\"}})` when JavaScript needs to run a shell command. \
 Imports and ambient runtime APIs are unavailable. Use Promise.all for independent calls. \
 Keep raw intermediate data inside the script and return only compact JSON-compatible results.\n\n\
 Available APIs:\n{capabilities}{plugin_instructions}"
@@ -1771,149 +2304,19 @@ fn host_runtime_event(name: &str, value: Value) -> Option<RuntimeEvent> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BackgroundNotificationOutcome {
-    Ignored,
-    Started,
-    Completed,
-}
-
-fn record_background_notification(
-    notification: HostNotification,
-    session_id: &str,
-    jobs: &mut HashSet<String>,
-    messages: &mut Vec<Value>,
-    session: &phi_core::session::Session,
-    events: &mpsc::UnboundedSender<RuntimeEvent>,
-) -> Result<BackgroundNotificationOutcome> {
-    if notification.value["sessionId"].as_str() != Some(session_id) {
-        return Ok(BackgroundNotificationOutcome::Ignored);
-    }
-    let job_id = notification.value["jobId"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
-    let command = notification.value["command"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
-    if job_id.is_empty() {
-        return Ok(BackgroundNotificationOutcome::Ignored);
-    }
-    let outcome = match notification.name.as_str() {
-        "process.backgrounded" if jobs.insert(job_id.clone()) => {
-            let event = RuntimeEvent::BackgroundStarted { job_id, command };
-            session.append(&event)?;
-            send(events, event)?;
-            BackgroundNotificationOutcome::Started
-        }
-        "process.completed" if jobs.remove(&job_id) => {
-            let success = notification.value["success"].as_bool().unwrap_or(false);
-            let exit_code = notification.value["exitCode"].as_i64().unwrap_or(-1);
-            let event = RuntimeEvent::BackgroundCompleted {
-                job_id: job_id.clone(),
-                command: command.clone(),
-                success,
-                exit_code,
-            };
-            session.append(&event)?;
-            send(events, event)?;
-            messages.push(json!({
-                "kind": "notification",
-                "name": "process.completed",
-                "content": format!(
-                    "Background command {job_id} completed with exit code {exit_code}. +Call process.poll with its jobId to retrieve its final output. Command: {command}"
-                ),
-            }));
-            BackgroundNotificationOutcome::Completed
-        }
-        _ => BackgroundNotificationOutcome::Ignored,
-    };
-    Ok(outcome)
-}
-
-fn record_execution_event(
-    event: ExecutionEvent,
-    execution_id: &str,
-    session: &phi_core::session::Session,
-    state: &mut SessionState,
-    events: &mpsc::UnboundedSender<RuntimeEvent>,
-) -> Result<()> {
-    match event {
-        ExecutionEvent::CapabilityStarted {
-            call_id,
-            name,
-            arguments,
-        } => {
-            let label = capability_label(&name, &arguments);
-            let event = RuntimeEvent::CapabilityStarted {
-                execution_id: execution_id.into(),
-                call_id: call_id.clone(),
-                name: name.clone(),
-                label: label.clone(),
-            };
-            session.append(&event)?;
-            send(events, event)?;
-            state.messages.push(json!({
-                "kind": "capability_call",
-                "execution_id": execution_id,
-                "call_id": call_id,
-                "name": name,
-                "label": label,
-            }));
-            session.save_state(&serde_json::to_string(state)?)?;
-        }
-        ExecutionEvent::CapabilityCompleted {
-            call_id,
-            name,
-            duration_ms,
-            error,
-        } => {
-            let error = error.map(|value| compact_inline(&value, 240));
-            let event = RuntimeEvent::CapabilityCompleted {
-                execution_id: execution_id.into(),
-                call_id: call_id.clone(),
-                name: name.clone(),
-                duration_ms,
-                error: error.clone(),
-            };
-            session.append(&event)?;
-            send(events, event)?;
-            state.messages.push(json!({
-                "kind": "capability_result",
-                "execution_id": execution_id,
-                "call_id": call_id,
-                "name": name,
-                "duration_ms": duration_ms,
-                "error": error,
-            }));
-            session.save_state(&serde_json::to_string(state)?)?;
-        }
-    }
-    Ok(())
-}
-
-fn record_execution_capability(event: &ExecutionEvent, names: &mut Vec<String>) {
-    if let ExecutionEvent::CapabilityStarted { name, .. } = event
-        && !names.contains(name)
-    {
-        names.push(name.clone());
-    }
-}
-
-fn limit_execute_output(result: Value, capabilities: &[String]) -> Result<(Value, String)> {
+fn limit_compute_output(result: Value, capabilities: &[String]) -> Result<(Value, String)> {
     let text = serde_json::to_string(&result)?;
-    if text.len() <= MAX_EXECUTE_OUTPUT_BYTES {
+    if text.len() <= MAX_COMPUTE_OUTPUT_BYTES {
         return Ok((result, text));
     }
     let actual_bytes = text.len();
     let result = json!({
         "error": {
-            "code": "execute_output_too_large",
+            "code": "compute_output_too_large",
             "message": format!(
-                "execute result is {actual_bytes} bytes; the limit is {MAX_EXECUTE_OUTPUT_BYTES} bytes"
+                "compute result is {actual_bytes} bytes; the limit is {MAX_COMPUTE_OUTPUT_BYTES} bytes"
             ),
-            "limitBytes": MAX_EXECUTE_OUTPUT_BYTES,
+            "limitBytes": MAX_COMPUTE_OUTPUT_BYTES,
             "actualBytes": actual_bytes,
             "capabilities": capabilities,
             "guidance": "Filter, summarize, paginate, or read a narrower range, then retry."
@@ -1924,6 +2327,13 @@ fn limit_execute_output(result: Value, capabilities: &[String]) -> Result<(Value
 }
 
 fn capability_label(name: &str, arguments: &Value) -> String {
+    if matches!(name, "exec" | "agent") {
+        return arguments
+            .get("label")
+            .and_then(Value::as_str)
+            .map(|label| format!("{name} {}", compact_inline(label, 72)))
+            .unwrap_or_else(|| name.to_owned());
+    }
     if let Some(arguments) = arguments.as_object() {
         for key in ["path", "pattern", "query", "command"] {
             if let Some(value) = arguments.get(key).and_then(Value::as_str) {
@@ -1942,6 +2352,14 @@ fn capability_label(name: &str, arguments: &Value) -> String {
     let redacted = redact_display_value(arguments);
     let detail = serde_json::to_string(&redacted).unwrap_or_else(|_| "{}".into());
     format!("{name} {}", compact_inline(&detail, 72))
+}
+
+fn visible_capability_name(name: &str) -> &str {
+    match name {
+        "process.exec" => "exec",
+        "agent.run" => "agent",
+        _ => name,
+    }
 }
 
 fn redact_display_value(value: &Value) -> Value {
@@ -2140,7 +2558,12 @@ export default {
       description: "Read a fixture.",
       returns: "{ value }.",
       errors: "Never fails.",
-      async run() { return { value: "isolated" }; },
+      async run({ delayMs = 0 }, context) {
+        context.emit("stdout", "started🙂");
+        if (delayMs) await new Promise((resolve) => setTimeout(resolve, delayMs));
+        context.emit("stderr", "finished");
+        return { value: "isolated" };
+      },
     }],
     providers: [{
       name: "test-provider",
@@ -2172,13 +2595,13 @@ export default {
         const results = params.messages.filter((message) => message.kind === "tool_result");
         if (results.length === 0) {
           return {
-            toolCalls: [{ callId: "first", name: "execute", arguments: JSON.stringify({ code: "return await fixture.read();" }) }],
+            toolCalls: [{ callId: "first", name: "compute", arguments: JSON.stringify({ code: "return await fixture.read();" }) }],
             messages: [],
           };
         }
         if (results.length === 1) {
           return {
-            toolCalls: [{ callId: "second", name: "execute", arguments: JSON.stringify({ code: "return {agentType: typeof agent, fixture: await fixture.read()};" }) }],
+            toolCalls: [{ callId: "second", name: "compute", arguments: JSON.stringify({ code: "return {agentType: typeof agent, fixture: await fixture.read()};" }) }],
             messages: [],
           };
         }
@@ -2241,6 +2664,7 @@ export default {
             &CancellationToken::new(),
             None,
             "parent",
+            None,
         )
         .await
     }
@@ -2261,6 +2685,7 @@ export default {
             &cancellation,
             None,
             "parent",
+            None,
         )
         .await
         .unwrap();
@@ -2287,6 +2712,7 @@ export default {
             &cancellation,
             None,
             "parent",
+            None,
         )
         .await
         .unwrap();
@@ -2344,6 +2770,7 @@ export default {
             &cancellation,
             None,
             "parent",
+            None,
         );
         let cancellation_task = async move {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -2456,7 +2883,7 @@ export default {
             "Promise.all",
             "JSON-compatible",
             "never shell syntax",
-            "process.exec",
+            "await exec",
             "Keep working until",
             "progress as commentary",
             "Do not launch another agent harness",
@@ -2522,11 +2949,14 @@ export default {
     }
 
     #[test]
-    fn provider_tool_surface_is_execute_only() {
+    fn provider_tool_surface_is_compute_lifecycle_only() {
         let source = include_str!("../../../plugins/openai/plugin.js");
-        assert!(source.contains("tools: [executeTool()]"));
-        assert!(source.contains("The code must be JavaScript, never shell syntax"));
-        assert!(source.contains("await process.exec"));
+        assert!(source.contains("tools: computeTools()"));
+        for name in ["compute", "compute_poll", "compute_cancel"] {
+            assert!(source.contains(&format!("name: \"{name}\"")));
+        }
+        assert!(!source.contains("name: \"execute\""));
+        assert!(source.contains("direct exec({command, stdin?})"));
         assert!(!source.contains("emit?.(\"tool_started\""));
         assert!(!source.contains("emit?.(\"tool_completed\""));
         assert!(host_runtime_event("tool_started", json!({})).is_none());
@@ -2554,25 +2984,190 @@ export default {
     }
 
     #[test]
-    fn execute_output_limit_returns_a_small_structured_error() {
+    fn compute_output_limit_returns_a_small_structured_error() {
         let capabilities = vec!["search.files".into(), "phi.session".into()];
         let (result, text) =
-            limit_execute_output(json!("x".repeat(MAX_EXECUTE_OUTPUT_BYTES)), &capabilities)
+            limit_compute_output(json!("x".repeat(MAX_COMPUTE_OUTPUT_BYTES)), &capabilities)
                 .unwrap();
-        assert_eq!(result["error"]["code"], "execute_output_too_large");
-        assert_eq!(result["error"]["limitBytes"], MAX_EXECUTE_OUTPUT_BYTES);
-        assert!(result["error"]["actualBytes"].as_u64().unwrap() > MAX_EXECUTE_OUTPUT_BYTES as u64);
+        assert_eq!(result["error"]["code"], "compute_output_too_large");
+        assert_eq!(result["error"]["limitBytes"], MAX_COMPUTE_OUTPUT_BYTES);
+        assert!(result["error"]["actualBytes"].as_u64().unwrap() > MAX_COMPUTE_OUTPUT_BYTES as u64);
         assert_eq!(result["error"]["capabilities"], json!(capabilities));
-        assert!(text.len() < MAX_EXECUTE_OUTPUT_BYTES);
+        assert!(text.len() < MAX_COMPUTE_OUTPUT_BYTES);
         assert!(!text.contains(&"x".repeat(1_000)));
     }
 
     #[test]
-    fn execute_output_limit_preserves_results_within_the_limit() {
+    fn compute_output_limit_preserves_results_within_the_limit() {
         let expected = json!({ "value": "small" });
-        let (result, text) = limit_execute_output(expected.clone(), &[]).unwrap();
+        let (result, text) = limit_compute_output(expected.clone(), &[]).unwrap();
         assert_eq!(result, expected);
         assert_eq!(text, serde_json::to_string(&expected).unwrap());
+    }
+
+    fn test_capability() -> CapabilityInvocation {
+        CapabilityInvocation {
+            id: "cap-test".into(),
+            name: "process.exec".into(),
+            label: "process.exec".into(),
+            started: Instant::now(),
+            duration_ms: None,
+            status: "running",
+            output: VecDeque::new(),
+            output_bytes: 0,
+            overwritten: false,
+        }
+    }
+
+    #[test]
+    fn capability_output_rolls_at_64_kib_across_both_channels() {
+        let mut capability = test_capability();
+        push_capability_output(&mut capability, "stdout", &"a".repeat(40 * 1024));
+        push_capability_output(&mut capability, "stderr", &"b".repeat(40 * 1024));
+        assert_eq!(capability.output_bytes, MAX_CAPABILITY_OUTPUT_BYTES);
+        assert!(capability.overwritten);
+        assert_eq!(
+            capability
+                .output
+                .iter()
+                .map(|chunk| chunk.data.len())
+                .sum::<usize>(),
+            MAX_CAPABILITY_OUTPUT_BYTES
+        );
+        assert_eq!(capability.output.front().unwrap().data.len(), 24 * 1024);
+    }
+
+    #[tokio::test]
+    async fn capability_tail_is_utf8_safe_and_reports_both_loss_modes() {
+        let mut capability = test_capability();
+        push_capability_output(&mut capability, "stdout", "old🙂new");
+        capability.overwritten = true;
+        let job = ComputeJob {
+            id: "compute-test".into(),
+            execution_id: "tool-test".into(),
+            started: Instant::now(),
+            cancellation: CancellationToken::new(),
+            state: Mutex::new(ComputeJobState {
+                status: ComputeStatus::Running,
+                result: None,
+                error: None,
+                capabilities: vec![capability],
+            }),
+            changed: Notify::new(),
+        };
+        let value = job_snapshot(&job, Some(("cap-test".into(), 6))).await;
+        assert_eq!(value["output"]["stdout"], "new");
+        assert_eq!(value["output"]["selectedBytes"], 3);
+        assert_eq!(value["output"]["overwritten"], true);
+        assert_eq!(value["output"]["omitted"], true);
+    }
+
+    #[test]
+    fn poll_options_reject_zero_bytes_and_cap_large_requests() {
+        assert!(
+            parse_output_request(Some(&json!({
+                "capabilityId": "cap", "bytes": 0
+            })))
+            .is_err()
+        );
+        assert_eq!(
+            parse_output_request(Some(&json!({
+                "capabilityId": "cap", "bytes": usize::MAX
+            })))
+            .unwrap()
+            .unwrap()
+            .1,
+            MAX_REQUESTED_CAPABILITY_OUTPUT_BYTES
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn compute_detaches_polls_and_cancels_with_session_scoped_jobs() {
+        tokio::task::LocalSet::new().run_until(async {
+            let cwd = tempfile::tempdir().unwrap();
+            let (home, host, registry) = child_test_host(cwd.path()).await;
+            let options = RunOptions {
+                workspace: cwd.path().to_owned(),
+                config_path: home.path().join("config.js"),
+                session_id: None,
+                output_schema: None,
+                observability: None,
+            };
+            let state = SessionState {
+                messages: Vec::new(), model: "test-model".into(), reasoning: "low".into(),
+                service_tier: "default".into(), compactions: 0,
+            };
+            let jobs = Arc::new(Mutex::new(HashMap::new()));
+            let (done, _done_rx) = mpsc::unbounded_channel();
+            let (events, _events_rx) = mpsc::unbounded_channel();
+            let cancellation = CancellationToken::new();
+            let detached = handle_compute_tool(
+                "compute", json!({ "code": "return await fixture.read();", "detachAfterMs": 0 }),
+                Arc::clone(&host), &registry, &options, &state, "session-a", "tool-a", &cancellation,
+                Arc::clone(&jobs), done.clone(), events.clone(),
+            ).await;
+            assert_eq!(detached["status"], "running");
+            let job_id = detached["jobId"].as_str().unwrap();
+            let terminal = handle_compute_tool(
+                "compute_poll", json!({ "jobId": job_id, "waitMs": 1000 }),
+                Arc::clone(&host), &registry, &options, &state, "session-a", "tool-a", &cancellation,
+                Arc::clone(&jobs), done.clone(), events.clone(),
+            ).await;
+            assert_eq!(terminal["status"], "completed");
+            assert_eq!(terminal["result"]["value"], "isolated");
+
+            let before_threshold = handle_compute_tool(
+                "compute", json!({ "code": "return await fixture.read();", "detachAfterMs": 1000 }),
+                Arc::clone(&host), &registry, &options, &state, "session-a", "tool-fast", &cancellation,
+                Arc::clone(&jobs), done.clone(), events.clone(),
+            ).await;
+            assert_eq!(before_threshold["value"], "isolated");
+
+            let delayed = handle_compute_tool(
+                "compute", json!({ "code": "return await fixture.read({delayMs: 100});", "detachAfterMs": 10 }),
+                Arc::clone(&host), &registry, &options, &state, "session-a", "tool-delayed", &cancellation,
+                Arc::clone(&jobs), done.clone(), events.clone(),
+            ).await;
+            assert_eq!(delayed["status"], "running");
+            let capability_id = delayed["capabilities"][0]["id"].as_str().unwrap();
+            let live = handle_compute_tool(
+                "compute_poll", json!({
+                    "jobId": delayed["jobId"],
+                    "output": { "capabilityId": capability_id }
+                }),
+                Arc::clone(&host), &registry, &options, &state, "session-a", "tool-poll", &cancellation,
+                Arc::clone(&jobs), done.clone(), events.clone(),
+            ).await;
+            assert_eq!(live["output"]["stdout"], "started🙂");
+            assert!(live["output"].get("stderr").is_some());
+            let delayed_terminal = handle_compute_tool(
+                "compute_poll", json!({ "jobId": delayed["jobId"], "waitMs": 1000 }),
+                Arc::clone(&host), &registry, &options, &state, "session-a", "tool-poll", &cancellation,
+                Arc::clone(&jobs), done.clone(), events.clone(),
+            ).await;
+            assert_eq!(delayed_terminal["status"], "completed");
+
+            let running = handle_compute_tool(
+                "compute", json!({ "code": "while (true) {}", "detachAfterMs": 0 }),
+                Arc::clone(&host), &registry, &options, &state, "session-a", "tool-a", &cancellation,
+                Arc::clone(&jobs), done.clone(), events.clone(),
+            ).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let cancelled = handle_compute_tool(
+                "compute_cancel", json!({ "jobId": running["jobId"] }),
+                Arc::clone(&host), &registry, &options, &state, "session-a", "tool-a", &cancellation,
+                Arc::clone(&jobs), done, events,
+            ).await;
+            assert_eq!(cancelled["status"], "cancelled");
+
+            let other_session_jobs = Arc::new(Mutex::new(HashMap::new()));
+            let hidden = handle_compute_tool(
+                "compute_poll", json!({ "jobId": job_id }),
+                host, &registry, &options, &state, "session-b", "tool-b", &cancellation,
+                other_session_jobs, mpsc::unbounded_channel().0, mpsc::unbounded_channel().0,
+            ).await;
+            assert_eq!(hidden["error"]["code"], "job_not_found");
+        }).await;
     }
 
     #[test]
@@ -2653,70 +3248,6 @@ export default {
         assert!(!label.contains("private"));
         assert!(label.contains("<redacted>"));
         assert!(label.chars().count() < 100);
-    }
-
-    #[test]
-    fn background_notifications_classify_completion_for_runtime_wakeup() {
-        let root = tempfile::tempdir().unwrap();
-        let session = phi_core::session::Session::create(
-            root.path(),
-            &phi_core::session::SessionMetadata::default(),
-        )
-        .unwrap();
-        let (events, mut received) = mpsc::unbounded_channel();
-        let mut jobs = HashSet::new();
-        let mut messages = Vec::new();
-        let value = |completed| {
-            let mut value = json!({
-                "sessionId": session.id(),
-                "jobId": "job-test",
-                "command": "sleep 1"
-            });
-            if completed {
-                value["success"] = json!(true);
-                value["exitCode"] = json!(0);
-            }
-            value
-        };
-
-        let started = record_background_notification(
-            HostNotification {
-                name: "process.backgrounded".into(),
-                value: value(false),
-            },
-            session.id(),
-            &mut jobs,
-            &mut messages,
-            &session,
-            &events,
-        )
-        .unwrap();
-        assert_eq!(started, BackgroundNotificationOutcome::Started);
-        assert!(matches!(
-            received.try_recv().unwrap(),
-            RuntimeEvent::BackgroundStarted { .. }
-        ));
-
-        let completed = record_background_notification(
-            HostNotification {
-                name: "process.completed".into(),
-                value: value(true),
-            },
-            session.id(),
-            &mut jobs,
-            &mut messages,
-            &session,
-            &events,
-        )
-        .unwrap();
-        assert_eq!(completed, BackgroundNotificationOutcome::Completed);
-        assert!(jobs.is_empty());
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0]["kind"], "notification");
-        assert!(matches!(
-            received.try_recv().unwrap(),
-            RuntimeEvent::BackgroundCompleted { .. }
-        ));
     }
 
     #[test]

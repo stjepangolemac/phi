@@ -6,7 +6,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::Instant,
 };
@@ -52,8 +52,9 @@ pub struct ModelSpec {
 }
 
 pub type CoreCapabilityFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + 'static>>;
+pub type CapabilityEmitter = Arc<dyn Fn(&str, String) + Send + Sync + 'static>;
 pub type CoreCapabilityHandler =
-    Arc<dyn Fn(String, Value) -> CoreCapabilityFuture + Send + Sync + 'static>;
+    Arc<dyn Fn(String, Value, CapabilityEmitter) -> CoreCapabilityFuture + Send + Sync + 'static>;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -92,6 +93,11 @@ pub enum ExecutionEvent {
         name: String,
         duration_ms: u64,
         error: Option<String>,
+    },
+    CapabilityOutput {
+        call_id: String,
+        channel: String,
+        data: String,
     },
 }
 
@@ -276,20 +282,19 @@ impl PluginHost {
         let cancellation = cancellation.clone();
         tokio::spawn(async move {
             tokio::select! {
-                _ = cancellation.cancelled() => {
-                    if pending.lock().await.contains_key(&id_for_cancel) {
-                        let line = serde_json::json!({
-                            "type": "cancel",
-                            "version": PROTOCOL_VERSION,
-                            "id": id_for_cancel
-                        });
-                        if let Ok(mut encoded) = serde_json::to_vec(&line) {
-                            encoded.push(b'\n');
-                            let _ = stdin.lock().await.write_all(&encoded).await;
-                        }
-                    }
-                }
+                _ = cancellation.cancelled() => {}
                 _ = watcher_tx.closed() => {}
+            }
+            if pending.lock().await.contains_key(&id_for_cancel) {
+                let line = serde_json::json!({
+                    "type": "cancel",
+                    "version": PROTOCOL_VERSION,
+                    "id": id_for_cancel
+                });
+                if let Ok(mut encoded) = serde_json::to_vec(&line) {
+                    encoded.push(b'\n');
+                    let _ = stdin.lock().await.write_all(&encoded).await;
+                }
             }
         });
         Ok(rx)
@@ -372,7 +377,6 @@ struct Dispatcher {
     core_values: Arc<HashMap<String, Value>>,
     core_handler: Option<CoreCapabilityHandler>,
     events: Option<mpsc::UnboundedSender<ExecutionEvent>>,
-    next_call_id: Arc<AtomicU64>,
 }
 
 #[deno_core::op2]
@@ -383,10 +387,7 @@ async fn op_capability_call(
     #[serde] arguments: serde_json::Value,
 ) -> Result<serde_json::Value, deno_error::JsErrorBox> {
     let dispatcher = state.borrow().borrow::<Dispatcher>().clone();
-    let call_id = format!(
-        "cap-{}",
-        dispatcher.next_call_id.fetch_add(1, Ordering::Relaxed)
-    );
+    let call_id = format!("cap-{}", Uuid::new_v4());
     let started = Instant::now();
     if let Some(sender) = &dispatcher.events {
         let _ = sender.send(ExecutionEvent::CapabilityStarted {
@@ -402,7 +403,20 @@ async fn op_capability_call(
     if let Some(handler) = &dispatcher.core_handler
         && name == "agent.run"
     {
-        return match handler(name.clone(), arguments).await {
+        let sender = dispatcher.events.clone();
+        let output_call_id = call_id.clone();
+        let emitter: CapabilityEmitter = Arc::new(move |channel, data| {
+            if matches!(channel, "stdout" | "stderr")
+                && let Some(sender) = &sender
+            {
+                let _ = sender.send(ExecutionEvent::CapabilityOutput {
+                    call_id: output_call_id.clone(),
+                    channel: channel.to_owned(),
+                    data,
+                });
+            }
+        });
+        return match handler(name.clone(), arguments, emitter).await {
             Ok(value) => {
                 send_capability_completed(&dispatcher, call_id, name, started, None);
                 Ok(value)
@@ -451,7 +465,18 @@ async fn op_capability_call(
                 );
                 return Err(deno_error::JsErrorBox::generic(message));
             }
-            Ok(HostEvent::Event { .. }) => {}
+            Ok(HostEvent::Event { name, value }) => {
+                if matches!(name.as_str(), "stdout" | "stderr")
+                    && let Some(data) = value.as_str()
+                    && let Some(sender) = &dispatcher.events
+                {
+                    let _ = sender.send(ExecutionEvent::CapabilityOutput {
+                        call_id: call_id.clone(),
+                        channel: name,
+                        data: data.to_owned(),
+                    });
+                }
+            }
             Ok(HostEvent::Result(value)) => {
                 send_capability_completed(&dispatcher, call_id, name, started, None);
                 return Ok(value);
@@ -537,7 +562,6 @@ pub async fn execute_with_dispatcher(
         core_values: Arc::new(core_values),
         core_handler,
         events,
-        next_call_id: Arc::new(AtomicU64::new(1)),
     };
     let mut runtime = JsRuntime::new(RuntimeOptions {
         extensions: vec![phi_execute::init(dispatcher)],
@@ -593,14 +617,14 @@ return validate(result);
     let value = runtime
         .with_event_loop_promise(resolve, Default::default())
         .await
-        .context("execute JavaScript")?;
+        .context("compute JavaScript")?;
     if cancellation.is_cancelled() {
         bail!("cancelled");
     }
     deno_core::scope!(scope, runtime);
     let value = v8::Local::new(scope, value);
     serde_v8::from_v8(scope, value).context(
-        "execute must return a JSON-compatible value (no undefined, functions, symbols, or cycles)",
+        "compute must return a JSON-compatible value (no undefined, functions, symbols, or cycles)",
     )
 }
 
@@ -615,7 +639,7 @@ fn execution_snapshot() -> &'static [u8] {
 fn bootstrap_source(capabilities: &[CapabilitySpec]) -> Result<String> {
     let mut namespaces: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
     for capability in capabilities {
-        if capability.name == "agent.run" {
+        if matches!(capability.name.as_str(), "agent.run" | "process.exec") {
             continue;
         }
         let Some((namespace, method)) = capability.name.split_once('.') else {
@@ -636,6 +660,14 @@ fn bootstrap_source(capabilities: &[CapabilitySpec]) -> Result<String> {
     {
         source.push_str(
             "const agent = Object.freeze((prompt, options = {}) => { if (typeof prompt !== 'string') return Promise.reject(new TypeError('agent prompt must be a string')); if (options === null || typeof options !== 'object' || Array.isArray(options)) return Promise.reject(new TypeError('agent options must be an object')); return call('agent.run', Object.assign({}, options, {prompt})); }); Object.defineProperty(globalThis, 'agent', {value: agent, enumerable: true});\n",
+        );
+    }
+    if capabilities
+        .iter()
+        .any(|capability| capability.name == "process.exec")
+    {
+        source.push_str(
+            "const exec = Object.freeze((arguments_ = {}) => call('process.exec', arguments_)); Object.defineProperty(globalThis, 'exec', {value: exec, enumerable: true});\n",
         );
     }
     for (namespace, methods) in namespaces {
@@ -696,16 +728,14 @@ const values = await Promise.all([
   files.read({{path: "one.txt"}}),
   files.read({{path: "two.txt"}}),
   files.read({{path: {absolute}}}),
-  process.exec({{command: "pwd"}}),
+  exec({{command: "pwd"}}),
 ]);
 return {{
   contents: values.slice(0, 3).map(value => value.content),
   cwd: values[3].stdout.trim(),
   deno: typeof Deno,
   fetch: typeof fetch,
-  processKeys: Object.keys(process),
-  processEnv: typeof process.env,
-  processCwd: typeof process.cwd,
+  processType: typeof process,
 }};
 "#,
             absolute = serde_json::to_string(absolute.path()).unwrap(),
@@ -729,12 +759,7 @@ return {{
         );
         assert_eq!(value["deno"], "undefined");
         assert_eq!(value["fetch"], "undefined");
-        assert_eq!(
-            value["processKeys"],
-            serde_json::json!(["exec", "poll", "kill"])
-        );
-        assert_eq!(value["processEnv"], "undefined");
-        assert_eq!(value["processCwd"], "undefined");
+        assert_eq!(value["processType"], "undefined");
 
         let patched = execute(
             Arc::clone(&host),
@@ -834,7 +859,13 @@ return results.map(result => result.status);
                 _ => None,
             })
             .collect::<Vec<_>>();
-        assert_eq!(started, [("cap-1", "files.read"), ("cap-2", "files.read")]);
+        assert_eq!(started.len(), 2);
+        assert!(
+            started
+                .iter()
+                .all(|(id, name)| id.starts_with("cap-") && *name == "files.read")
+        );
+        assert_ne!(started[0].0, started[1].0);
         let completed = events
             .iter()
             .filter_map(|event| match event {
@@ -844,8 +875,13 @@ return results.map(result => result.status);
                 _ => None,
             })
             .collect::<Vec<_>>();
-        assert!(completed.contains(&("cap-1", false)));
-        assert!(completed.contains(&("cap-2", true)));
+        assert!(completed.iter().any(|(_, failed)| !failed));
+        assert!(completed.iter().any(|(_, failed)| *failed));
+        assert!(
+            completed
+                .iter()
+                .all(|(id, _)| started.iter().any(|(started, _)| started == id))
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -859,7 +895,7 @@ return results.map(result => result.status);
             returns: "test".into(),
             errors: "test".into(),
         };
-        let handler: CoreCapabilityHandler = Arc::new(|name, arguments| {
+        let handler: CoreCapabilityHandler = Arc::new(|name, arguments, _emit| {
             Box::pin(async move {
                 assert_eq!(name, "agent.run");
                 Ok(arguments)
@@ -902,6 +938,30 @@ return results.map(result => result.status);
         .await
         .unwrap_err();
         assert!(format!("{error:#}").contains("cancel") || cancellation.is_cancelled());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unawaited_capabilities_do_not_outlive_javascript_completion() {
+        let cwd = tempfile::tempdir().unwrap();
+        let marker = cwd.path().join("late.txt");
+        let (_state, host) = host(cwd.path()).await;
+        let capabilities = host.registry().capabilities.clone();
+        let code = format!(
+            "exec({{command: {}}}); return 'done';",
+            serde_json::to_string(&format!("sleep 0.1; touch {}", marker.display())).unwrap()
+        );
+        let value = execute(
+            host,
+            &capabilities,
+            HashMap::new(),
+            &code,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(value, "done");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!marker.exists());
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -957,97 +1017,43 @@ return results.map(result => result.status);
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn background_processes_stream_notifications_and_incremental_output() {
+    async fn exec_streams_output_and_accepts_stdin() {
         let cwd = tempfile::tempdir().unwrap();
         let (_state, host) = host(cwd.path()).await;
-        let mut notifications = host.subscribe_notifications();
+        assert!(!host.registry().capabilities.iter().any(|capability| {
+            matches!(capability.name.as_str(), "process.poll" | "process.kill")
+        }));
         let cancellation = CancellationToken::new();
-        let started = host
-            .request(
+        let mut events = host
+            .request_events(
                 "capability.call",
                 serde_json::json!({
                     "name": "process.exec",
-                    "arguments": {
-                        "command": "printf first; sleep 0.05; printf second",
-                        "backgroundAfterMs": 0
-                    },
-                    "context": { "id": "session-test" }
+                    "arguments": { "command": "cat; printf err >&2", "stdin": "input" }
                 }),
                 &cancellation,
             )
             .await
             .unwrap();
-        assert_eq!(started["status"], "running");
-        let job_id = started["jobId"].as_str().unwrap();
-        let backgrounded = notifications.recv().await.unwrap();
-        assert_eq!(backgrounded.name, "process.backgrounded");
-        assert_eq!(backgrounded.value["sessionId"], "session-test");
-        let completed = notifications.recv().await.unwrap();
-        assert_eq!(completed.name, "process.completed");
-        assert_eq!(completed.value["jobId"], job_id);
-
-        let polled = host
-            .request(
-                "capability.call",
-                serde_json::json!({
-                    "name": "process.poll",
-                    "arguments": {
-                        "jobId": job_id,
-                        "cursor": started["cursor"]
-                    },
-                    "context": { "id": "session-test" }
-                }),
-                &cancellation,
-            )
-            .await
-            .unwrap();
-        assert_eq!(polled["status"], "completed");
-        assert_eq!(polled["stdout"], "firstsecond");
-        assert_eq!(polled["exitCode"], 0);
-
-        let waiting = host
-            .request(
-                "capability.call",
-                serde_json::json!({
-                    "name": "process.exec",
-                    "arguments": {
-                        "command": "sleep 0.05; printf waited",
-                        "backgroundAfterMs": 0
-                    },
-                    "context": { "id": "session-test" }
-                }),
-                &cancellation,
-            )
-            .await
-            .unwrap();
-        let waiting_job = waiting["jobId"].as_str().unwrap();
-        let immediate = host
-            .request(
-                "capability.call",
-                serde_json::json!({
-                    "name": "process.poll",
-                    "arguments": { "jobId": waiting_job, "waitMs": 0 },
-                    "context": { "id": "session-test" }
-                }),
-                &cancellation,
-            )
-            .await
-            .unwrap();
-        assert_eq!(immediate["status"], "running");
-        let waited = host
-            .request(
-                "capability.call",
-                serde_json::json!({
-                    "name": "process.poll",
-                    "arguments": { "jobId": waiting_job },
-                    "context": { "id": "session-test" }
-                }),
-                &cancellation,
-            )
-            .await
-            .unwrap();
-        assert_eq!(waited["status"], "completed");
-        assert_eq!(waited["stdout"], "waited");
+        let mut streamed_stdout = String::new();
+        let mut streamed_stderr = String::new();
+        let result = loop {
+            match events.recv().await.unwrap().unwrap() {
+                HostEvent::Event { name, value } if name == "stdout" => {
+                    streamed_stdout.push_str(value.as_str().unwrap())
+                }
+                HostEvent::Event { name, value } if name == "stderr" => {
+                    streamed_stderr.push_str(value.as_str().unwrap())
+                }
+                HostEvent::Event { .. } => {}
+                HostEvent::Result(value) => break value,
+            }
+        };
+        assert_eq!(streamed_stdout, "input");
+        assert_eq!(streamed_stderr, "err");
+        assert_eq!(result["stdout"], "input");
+        assert_eq!(result["stderr"], "err");
+        assert_eq!(result["exitCode"], 0);
     }
 
     #[tokio::test(flavor = "current_thread")]
