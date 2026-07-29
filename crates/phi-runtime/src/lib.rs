@@ -28,6 +28,9 @@ const DEFAULT_CAPABILITY_OUTPUT_BYTES: usize = 4096;
 const MAX_REQUESTED_CAPABILITY_OUTPUT_BYTES: usize = 60 * 1024;
 const MAX_POLL_WAIT_MS: u64 = 30_000;
 const MAX_VISIBLE_CAPABILITIES: usize = 64;
+// At most six JSON bytes can be needed per input byte (for escaped controls).
+// This keeps 64 rendered name/label pairs safely inside the poll envelope.
+const MAX_CAPABILITY_METADATA_BYTES: usize = 64;
 const POLL_ENVELOPE_RESERVE_BYTES: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +77,7 @@ struct CapabilityInvocation {
 
 struct ComputeJobState {
     status: ComputeStatus,
+    duration_ms: Option<u64>,
     result: Option<Value>,
     error: Option<String>,
     capabilities: Vec<CapabilityInvocation>,
@@ -1066,6 +1070,7 @@ async fn handle_compute_tool(
                 cancellation,
                 state: Mutex::new(ComputeJobState {
                     status: ComputeStatus::Running,
+                    duration_ms: None,
                     result: None,
                     error: None,
                     capabilities: Vec::new(),
@@ -1331,6 +1336,7 @@ fn spawn_compute(
         }
         let mut forced_completions = Vec::new();
         let mut inner = job.state.lock().await;
+        inner.duration_ms = Some(elapsed_ms(job.started));
         if job.cancellation.is_cancelled() {
             inner.status = ComputeStatus::Cancelled;
             inner.error = Some("computation was cancelled".into());
@@ -1422,10 +1428,14 @@ async fn update_job_capability(
             arguments,
         } => {
             let visible_name = visible_capability_name(name);
-            let label = capability_label(visible_name, arguments);
+            let visible_name = compact_utf8_bytes(visible_name, MAX_CAPABILITY_METADATA_BYTES);
+            let label = compact_utf8_bytes(
+                &capability_label(&visible_name, arguments),
+                MAX_CAPABILITY_METADATA_BYTES,
+            );
             state.capabilities.push(CapabilityInvocation {
                 id: call_id.clone(),
-                name: visible_name.into(),
+                name: visible_name.clone(),
                 label: label.clone(),
                 started: Instant::now(),
                 duration_ms: None,
@@ -1437,7 +1447,7 @@ async fn update_job_capability(
             let event = RuntimeEvent::CapabilityStarted {
                 execution_id: job.execution_id.clone(),
                 call_id: call_id.clone(),
-                name: visible_name.into(),
+                name: visible_name,
                 label,
             };
             if let Some(session) = session {
@@ -1542,6 +1552,22 @@ fn utf8_suffix_at_most(value: &str, bytes: usize) -> &str {
     &value[index..]
 }
 
+fn compact_utf8_bytes(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_owned();
+    }
+    let suffix = "…";
+    let mut end = max_bytes.saturating_sub(suffix.len()).min(value.len());
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{suffix}", &value[..end])
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+}
+
 async fn wait_for_job(job: &ComputeJob, timeout: Option<Duration>) {
     let wait = async {
         loop {
@@ -1621,12 +1647,15 @@ fn base_job_snapshot(job: &ComputeJob, state: &ComputeJobState) -> Value {
         .collect::<Vec<_>>();
     visible.sort_by_key(|capability| capability.started);
     let capabilities = visible.into_iter().map(|capability| json!({
-        "id": capability.id, "name": capability.name, "label": capability.label, "status": capability.status,
-        "durationMs": capability.duration_ms.unwrap_or_else(|| capability.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64),
+        "id": capability.id,
+        "name": compact_utf8_bytes(&capability.name, MAX_CAPABILITY_METADATA_BYTES),
+        "label": compact_utf8_bytes(&capability.label, MAX_CAPABILITY_METADATA_BYTES),
+        "status": capability.status,
+        "durationMs": capability.duration_ms.unwrap_or_else(|| elapsed_ms(capability.started)),
     })).collect::<Vec<_>>();
     json!({
         "jobId": job.id, "status": state.status.as_str(),
-        "durationMs": job.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+        "durationMs": state.duration_ms.unwrap_or_else(|| elapsed_ms(job.started)),
         "capabilities": capabilities,
         "capabilityCounts": { "total": total_capabilities, "running": running_capabilities },
         "capabilitiesOmitted": total_capabilities.saturating_sub(MAX_VISIBLE_CAPABILITIES),
@@ -3300,6 +3329,7 @@ export default {
             cancellation: CancellationToken::new(),
             state: Mutex::new(ComputeJobState {
                 status: ComputeStatus::Running,
+                duration_ms: None,
                 result: None,
                 error: None,
                 capabilities: vec![capability],
@@ -3391,6 +3421,7 @@ export default {
             cancellation: CancellationToken::new(),
             state: Mutex::new(ComputeJobState {
                 status: ComputeStatus::Completed,
+                duration_ms: Some(1),
                 result: None,
                 error: None,
                 capabilities,
@@ -3419,6 +3450,80 @@ export default {
             "compute_output_too_large"
         );
         assert!(serde_json::to_vec(&snapshot).unwrap().len() <= MAX_COMPUTE_OUTPUT_BYTES);
+    }
+
+    #[tokio::test]
+    async fn long_multibyte_metadata_keeps_all_snapshot_phases_under_the_byte_limit() {
+        let mut capabilities = (0..100)
+            .map(|index| CapabilityInvocation {
+                id: format!("cap-{index}"),
+                name: "能力".repeat(2_048),
+                label: "🙂実行".repeat(2_048),
+                started: Instant::now(),
+                duration_ms: None,
+                status: "running",
+                output: VecDeque::new(),
+                output_bytes: 0,
+                overwritten: false,
+            })
+            .collect::<Vec<_>>();
+        push_capability_output(&mut capabilities[99], "stdout", "targeted🙂output");
+        let job = ComputeJob {
+            id: "compute-long-metadata".into(),
+            execution_id: "tool-long-metadata".into(),
+            started: Instant::now(),
+            cancellation: CancellationToken::new(),
+            state: Mutex::new(ComputeJobState {
+                status: ComputeStatus::Running,
+                duration_ms: None,
+                result: None,
+                error: None,
+                capabilities,
+            }),
+            changed: Notify::new(),
+        };
+
+        let immediate = job_snapshot(&job, None).await;
+        assert_snapshot_metadata_is_bounded(&immediate, "running", 100, 100, 36);
+
+        let targeted = job_snapshot(&job, Some(("cap-99".into(), 4096, 4096))).await;
+        assert_snapshot_metadata_is_bounded(&targeted, "running", 100, 100, 36);
+        assert_eq!(targeted["output"]["stdout"], "targeted🙂output");
+
+        {
+            let mut state = job.state.lock().await;
+            state.status = ComputeStatus::Completed;
+            state.duration_ms = Some(elapsed_ms(job.started));
+            state.result = Some(json!({ "ok": true }));
+            for capability in &mut state.capabilities {
+                capability.status = "completed";
+                capability.duration_ms = Some(elapsed_ms(capability.started));
+            }
+        }
+        let terminal = job_snapshot(&job, None).await;
+        assert_snapshot_metadata_is_bounded(&terminal, "completed", 100, 0, 36);
+        assert_eq!(terminal["jobId"], "compute-long-metadata");
+        assert_eq!(terminal["result"]["ok"], true);
+    }
+
+    fn assert_snapshot_metadata_is_bounded(
+        snapshot: &Value,
+        status: &str,
+        total: u64,
+        running: u64,
+        omitted: u64,
+    ) {
+        assert_eq!(snapshot["status"], status);
+        assert_eq!(snapshot["capabilityCounts"]["total"], total);
+        assert_eq!(snapshot["capabilityCounts"]["running"], running);
+        assert_eq!(snapshot["capabilitiesOmitted"], omitted);
+        let capabilities = snapshot["capabilities"].as_array().unwrap();
+        assert_eq!(capabilities.len(), MAX_VISIBLE_CAPABILITIES);
+        for capability in capabilities {
+            assert!(capability["name"].as_str().unwrap().len() <= MAX_CAPABILITY_METADATA_BYTES);
+            assert!(capability["label"].as_str().unwrap().len() <= MAX_CAPABILITY_METADATA_BYTES);
+        }
+        assert!(serde_json::to_vec(snapshot).unwrap().len() <= MAX_COMPUTE_OUTPUT_BYTES);
     }
 
     #[test]
@@ -3568,6 +3673,15 @@ export default {
                 Arc::clone(&jobs), done.clone(), events.clone(),
             ).await;
             assert_eq!(delayed_terminal["status"], "completed");
+            let terminal_duration = delayed_terminal["durationMs"].as_u64().unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let repeated_terminal = handle_compute_tool(
+                "compute_poll", json!({ "jobId": delayed["jobId"] }),
+                Arc::clone(&host), &registry, &options, &state, "session-a", "tool-poll", &cancellation,
+                Arc::clone(&jobs), done.clone(), events.clone(),
+            ).await;
+            assert_eq!(repeated_terminal["status"], "completed");
+            assert_eq!(repeated_terminal["durationMs"], terminal_duration);
 
             let running = handle_compute_tool(
                 "compute", json!({ "code": "while (true) {}", "detachAfterMs": 0 }),
