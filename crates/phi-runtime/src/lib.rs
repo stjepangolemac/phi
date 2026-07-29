@@ -1217,12 +1217,24 @@ where
     T: Send + 'static,
     F: FnOnce(&tokio::runtime::Runtime) -> Result<T> + Send + 'static,
 {
-    tokio::task::spawn_blocking(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .context("build compute runtime")?;
-        run(&runtime)
+    let (completed, completion) = tokio::sync::oneshot::channel();
+    let worker = std::thread::Builder::new()
+        .name("phi-compute".into())
+        .spawn(move || {
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .context("build compute runtime")
+                .and_then(|runtime| run(&runtime));
+            let _ = completed.send(result);
+        });
+    tokio::spawn(async move {
+        let worker = worker.context("start compute worker")?;
+        let result = completion.await.context("compute worker stopped");
+        worker
+            .join()
+            .map_err(|_| anyhow::Error::msg("compute worker panicked"))?;
+        result?
     })
 }
 
@@ -1830,8 +1842,9 @@ async fn child_agent_loop_inner(
         "role": "user",
         "content": prompt,
     })];
-    let (completed, _completed_rx) = mpsc::unbounded_channel();
+    let (completed, mut completed_rx) = mpsc::unbounded_channel::<String>();
     let (runtime_events, _runtime_events_rx) = mpsc::unbounded_channel();
+    let mut detached_jobs = HashSet::new();
     let child_options = RunOptions {
         workspace: workspace.to_owned(),
         config_path: workspace.join(".phi-child-runtime"),
@@ -1849,6 +1862,11 @@ async fn child_agent_loop_inner(
     loop {
         if cancellation.is_cancelled() {
             return Err(agent_error("cancelled", "parent call was cancelled"));
+        }
+        while let Ok(job_id) = completed_rx.try_recv() {
+            if detached_jobs.remove(&job_id) {
+                messages.push(compute_completion_message(&job_id));
+            }
         }
         let mut stream = host
             .request_events(
@@ -1905,6 +1923,28 @@ async fn child_agent_loop_inner(
             if !provider.turn_complete {
                 continue;
             }
+            if !detached_jobs.is_empty() {
+                loop {
+                    tokio::select! {
+                        _ = cancellation.cancelled() => {
+                            return Err(agent_error("cancelled", "parent call was cancelled"));
+                        }
+                        completed = completed_rx.recv() => {
+                            let Some(job_id) = completed else {
+                                return Err(agent_error(
+                                    "provider_failure",
+                                    "compute completion channel stopped",
+                                ));
+                            };
+                            if detached_jobs.remove(&job_id) {
+                                messages.push(compute_completion_message(&job_id));
+                                break;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             return match output_schema {
                 None => Ok(Value::String(provider.output)),
                 Some(schema) => {
@@ -1950,6 +1990,11 @@ async fn child_agent_loop_inner(
                 runtime_events.clone(),
             )
             .await;
+            if value["status"] == "running"
+                && let Some(job_id) = value["jobId"].as_str()
+            {
+                detached_jobs.insert(job_id.to_owned());
+            }
             if cancellation.is_cancelled() {
                 return Err(agent_error("cancelled", "parent call was cancelled"));
             }
@@ -2703,6 +2748,21 @@ export default {
           };
           return { output: results[1].content, turnComplete: true, messages: [] };
         }
+        if (prompt === "child-detached-completion") {
+          if (results.length === 0) return {
+            toolCalls: [{ callId: "detach", name: "compute", arguments: JSON.stringify({
+              code: "return await fixture.read({delayMs: 100});", detachAfterMs: 0,
+            }) }], messages: [],
+          };
+          const completion = params.messages.some((message) =>
+            message.kind === "notification" && message.name === "compute.completed"
+          );
+          return {
+            output: completion ? "detached completion handled" : "premature final",
+            turnComplete: true,
+            messages: [],
+          };
+        }
         if (results.length === 0) {
           return {
             toolCalls: [{ callId: "first", name: "compute", arguments: JSON.stringify({ code: "return await fixture.read();" }) }],
@@ -2851,6 +2911,24 @@ export default {
             .unwrap();
         let cancelled: Value = serde_json::from_str(cancelled.as_str().unwrap()).unwrap();
         assert_eq!(cancelled["status"], "cancelled");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn child_waits_for_detached_compute_and_continues_after_completion() {
+        let cwd = tempfile::tempdir().unwrap();
+        let (_state, host, registry) = child_test_host(cwd.path()).await;
+
+        let result = run_test_child(
+            host,
+            registry,
+            cwd.path(),
+            "child-detached-completion",
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result, json!("detached completion handled"));
     }
 
     #[tokio::test]
@@ -3341,6 +3419,88 @@ export default {
             "compute_output_too_large"
         );
         assert!(serde_json::to_vec(&snapshot).unwrap().len() <= MAX_COMPUTE_OUTPUT_BYTES);
+    }
+
+    #[test]
+    fn queued_compute_can_be_cancelled_while_blocking_pool_is_saturated() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&runtime, async {
+            let cwd = tempfile::tempdir().unwrap();
+            let (home, host, registry) = child_test_host(cwd.path()).await;
+            let options = RunOptions {
+                workspace: cwd.path().to_owned(),
+                config_path: home.path().join("config.js"),
+                session_id: None,
+                output_schema: None,
+                observability: None,
+            };
+            let state = SessionState {
+                messages: Vec::new(),
+                model: "test-model".into(),
+                reasoning: "low".into(),
+                service_tier: "default".into(),
+                compactions: 0,
+            };
+            let jobs = Arc::new(Mutex::new(HashMap::new()));
+            let (done, _done_rx) = mpsc::unbounded_channel();
+            let (events, _events_rx) = mpsc::unbounded_channel();
+            let cancellation = CancellationToken::new();
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+            });
+            started_rx.await.unwrap();
+
+            let detached = handle_compute_tool(
+                "compute",
+                json!({ "code": "while (true) {}", "detachAfterMs": 0 }),
+                Arc::clone(&host),
+                &registry,
+                &options,
+                &state,
+                "session-saturated",
+                "tool-saturated",
+                &cancellation,
+                Arc::clone(&jobs),
+                done.clone(),
+                events.clone(),
+            )
+            .await;
+            let job_id = detached["jobId"].as_str().unwrap().to_owned();
+            tokio::task::yield_now().await;
+
+            let cancelled = tokio::time::timeout(
+                Duration::from_secs(1),
+                handle_compute_tool(
+                    "compute_cancel",
+                    json!({ "jobId": job_id }),
+                    host,
+                    &registry,
+                    &options,
+                    &state,
+                    "session-saturated",
+                    "tool-saturated",
+                    &cancellation,
+                    jobs,
+                    done,
+                    events,
+                ),
+            )
+            .await;
+            let _ = release_tx.send(());
+            blocker.await.unwrap();
+
+            assert_eq!(
+                cancelled.expect("queued cancellation timed out")["status"],
+                "cancelled"
+            );
+        });
     }
 
     #[tokio::test(flavor = "current_thread")]

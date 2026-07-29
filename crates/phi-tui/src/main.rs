@@ -1078,7 +1078,12 @@ impl App {
                 }
                 Some("tool_call") => {
                     let call_id = message["call_id"].as_str().unwrap_or_default().to_owned();
-                    let name = message["name"].as_str().unwrap_or_default().to_owned();
+                    let name = match message["name"].as_str().unwrap_or_default() {
+                        // `execute` was the pre-compute lifecycle tool name. Keep
+                        // this alias confined to persisted history hydration.
+                        "execute" => "compute".to_owned(),
+                        name => name.to_owned(),
+                    };
                     let arguments = message["arguments"]
                         .as_str()
                         .and_then(|value| serde_json::from_str(value).ok())
@@ -3550,6 +3555,36 @@ mod tests {
             }),
         ]);
 
+        assert_eq!(app.transcript[0].0, "actions");
+        assert!(app.transcript[0].1.starts_with("Completed 1 action · "));
+        assert!(app.transcript[0].1.contains("✓ files.read README.md · 3ms"));
+    }
+
+    #[test]
+    fn restored_history_aliases_legacy_execute_actions_to_compute() {
+        let mut app = app();
+        app.restore_history(vec![
+            serde_json::json!({
+                "kind": "tool_call", "call_id": "execute-1", "name": "execute",
+                "arguments": "{\"code\":\"return await files.read({path:'README.md'})\"}"
+            }),
+            serde_json::json!({
+                "kind": "capability_call", "execution_id": "execute-1",
+                "call_id": "cap-1", "name": "files.read",
+                "label": "files.read README.md"
+            }),
+            serde_json::json!({
+                "kind": "capability_result", "execution_id": "execute-1",
+                "call_id": "cap-1", "name": "files.read",
+                "duration_ms": 3, "error": null
+            }),
+            serde_json::json!({
+                "kind": "tool_result", "call_id": "execute-1",
+                "content": "{\"content\":\"# Phi\"}"
+            }),
+        ]);
+
+        assert_eq!(app.transcript.len(), 1);
         assert_eq!(app.transcript[0].0, "actions");
         assert!(app.transcript[0].1.starts_with("Completed 1 action · "));
         assert!(app.transcript[0].1.contains("✓ files.read README.md · 3ms"));
