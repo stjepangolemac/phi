@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::Result;
@@ -68,6 +68,10 @@ impl tui_markdown::StyleSheet for PhiMarkdown {
 
 #[derive(Clone)]
 enum Picker {
+    Session {
+        sessions: Vec<phi_runtime::SessionInfo>,
+        selected: usize,
+    },
     Model {
         selected: usize,
     },
@@ -564,9 +568,17 @@ impl App {
         let Some(mut picker) = self.picker.take() else {
             return;
         };
+        if matches!(picker, Picker::Session { .. })
+            && key.code == KeyCode::Char('c')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+        {
+            self.quit = true;
+            return;
+        }
         let options = picker_options(&picker, &self.catalog);
         let selected = match &mut picker {
-            Picker::Model { selected }
+            Picker::Session { selected, .. }
+            | Picker::Model { selected }
             | Picker::Reasoning { selected, .. }
             | Picker::ServiceTier { selected, .. } => selected,
         };
@@ -577,6 +589,10 @@ impl App {
             }
             KeyCode::Esc => {
                 let stage = match picker {
+                    Picker::Session { .. } => {
+                        self.quit = true;
+                        return;
+                    }
                     Picker::Model { .. } => "Model",
                     Picker::Reasoning { .. } => "Reasoning",
                     Picker::ServiceTier { .. } => "Service tier",
@@ -587,10 +603,24 @@ impl App {
             }
             KeyCode::Enter => {
                 let Some(value) = options.get(*selected).map(|option| option.value.clone()) else {
-                    self.push_transcript("error", "No models available.");
+                    let message = if matches!(picker, Picker::Session { .. }) {
+                        "No saved sessions."
+                    } else {
+                        "No models available."
+                    };
+                    self.push_transcript("error", message);
+                    self.picker = Some(picker);
                     return;
                 };
                 picker = match picker {
+                    Picker::Session { .. } => match self.resume_session(&value) {
+                        Ok(()) => return,
+                        Err(error) => {
+                            self.push_transcript("error", error.to_string());
+                            self.picker = Some(picker);
+                            return;
+                        }
+                    },
                     Picker::Model { .. } => {
                         let model = self
                             .catalog
@@ -654,6 +684,24 @@ impl App {
 
     fn finish_model_picker(&mut self, model: String, reasoning: String, tier: String) {
         self.start_command(model_selection_invocation(model, reasoning, tier));
+    }
+
+    fn resume_session(&mut self, id: &str) -> Result<()> {
+        let mut options = self.options.clone();
+        options.session_id = Some(id.into());
+        let history = phi_runtime::session_history(&options, id)?;
+        let catalog = phi_runtime::command_catalog(&options)?;
+        self.options = options;
+        self.session_id = Some(id.into());
+        self.catalog = catalog;
+        self.token_budget = selected_context_window(&self.catalog);
+        self.transcript.clear();
+        self.transcript_cache.clear();
+        self.transcript_offsets.clear();
+        self.history_hydrated = false;
+        self.restore_history(history);
+        self.follow = true;
+        Ok(())
     }
 
     fn on_runtime(&mut self, event: RuntimeEvent) {
@@ -1427,6 +1475,31 @@ pub async fn launch(options: RunOptions, prompt: Option<String>) -> Result<()> {
         app.submit();
     }
 
+    run_terminal(&mut app).await
+}
+
+pub async fn launch_resume_picker(
+    options: RunOptions,
+    sessions: Vec<phi_runtime::SessionInfo>,
+) -> Result<()> {
+    let catalog = phi_runtime::command_catalog(&options)?;
+    let mut app = App::new(options, catalog);
+    let message = if sessions.is_empty() {
+        "No saved sessions."
+    } else {
+        "Select a chat to resume."
+    };
+    app.transcript = vec![("note".into(), message.into())];
+    app.transcript_cache = vec![None];
+    app.picker = Some(Picker::Session {
+        sessions,
+        selected: 0,
+    });
+
+    run_terminal(&mut app).await
+}
+
+async fn run_terminal(app: &mut App) -> Result<()> {
     let mut terminal = ratatui::init();
     if let Err(error) = crossterm::execute!(std::io::stdout(), EnableMouseCapture) {
         ratatui::restore();
@@ -1437,7 +1510,7 @@ pub async fn launch(options: RunOptions, prompt: Option<String>) -> Result<()> {
         PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
     )
     .is_ok();
-    let result = event_loop(&mut terminal, &mut app).await;
+    let result = event_loop(&mut terminal, app).await;
     if keyboard_enhanced {
         let _ = crossterm::execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
     }
@@ -1719,6 +1792,14 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
 
 fn picker_options(picker: &Picker, catalog: &CommandCatalog) -> Vec<PickerItem> {
     match picker {
+        Picker::Session { sessions, .. } => sessions
+            .iter()
+            .map(|session| PickerItem {
+                label: human_age(session.updated_at),
+                description: session.title.clone(),
+                value: session.id.clone(),
+            })
+            .collect(),
         Picker::Model { .. } => catalog
             .models
             .iter()
@@ -1777,24 +1858,36 @@ fn model_selection_invocation(
 fn draw_picker(frame: &mut Frame, picker: &Picker, catalog: &CommandCatalog, composer: Rect) {
     let options = picker_options(picker, catalog);
     let selected = match picker {
-        Picker::Model { selected }
+        Picker::Session { selected, .. }
+        | Picker::Model { selected }
         | Picker::Reasoning { selected, .. }
         | Picker::ServiceTier { selected, .. } => *selected,
     };
-    let label_width = options
-        .iter()
-        .map(|option| UnicodeWidthStr::width(option.label.as_str()))
-        .max()
-        .unwrap_or_default();
-    let lines = options.iter().enumerate().map(|(index, option)| {
-        picker_line(
-            index == selected,
-            option,
-            label_width,
-            composer.width as usize,
-        )
-    });
-    let lines = lines.collect::<Vec<_>>();
+    let label_width = picker_label_width(picker, &options);
+    let header = matches!(picker, Picker::Session { .. })
+        .then(|| Line::raw(format!("  {:label_width$}  Chat / Session ID", "Age")));
+    let header_height = usize::from(header.is_some());
+    let visible_rows = (composer.y as usize).saturating_sub(header_height).max(1);
+    let start = selected
+        .saturating_add(1)
+        .saturating_sub(visible_rows)
+        .min(options.len().saturating_sub(visible_rows));
+    let mut lines = header.into_iter().collect::<Vec<_>>();
+    lines.extend(
+        options
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(visible_rows)
+            .map(|(index, option)| {
+                picker_line(
+                    index == selected,
+                    option,
+                    label_width,
+                    composer.width as usize,
+                )
+            }),
+    );
     let height = (lines.len() as u16).min(composer.y);
     let area = picker_area(composer, height);
     frame.render_widget(Clear, area);
@@ -1802,6 +1895,31 @@ fn draw_picker(frame: &mut Frame, picker: &Picker, catalog: &CommandCatalog, com
         Paragraph::new(lines).style(Style::default().bg(Color::Rgb(30, 30, 34))),
         area,
     );
+}
+
+fn picker_label_width(picker: &Picker, options: &[PickerItem]) -> usize {
+    options
+        .iter()
+        .map(|option| UnicodeWidthStr::width(option.label.as_str()))
+        .max()
+        .unwrap_or_default()
+        .max(usize::from(matches!(picker, Picker::Session { .. })) * 3)
+}
+
+fn human_age(updated_at: u64) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let seconds = now.saturating_sub(updated_at);
+    match seconds {
+        0..=59 => format!("{seconds}s"),
+        60..=3_599 => format!("{}m", seconds / 60),
+        3_600..=86_399 => format!("{}h", seconds / 3_600),
+        86_400..=604_799 => format!("{}d", seconds / 86_400),
+        604_800..=31_535_999 => format!("{}w", seconds / 604_800),
+        _ => format!("{}y", seconds / 31_536_000),
+    }
 }
 
 fn picker_line(
@@ -5526,6 +5644,76 @@ mod tests {
 
         app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(app.picker, Some(Picker::ServiceTier { .. })));
+    }
+
+    #[test]
+    fn session_picker_shows_age_and_chat_title() {
+        let app = app();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let picker = Picker::Session {
+            sessions: vec![phi_runtime::SessionInfo {
+                id: "00000000-0000-4000-8000-000000000001".into(),
+                updated_at: now - 120,
+                title: "Fix resume".into(),
+            }],
+            selected: 0,
+        };
+
+        let options = picker_options(&picker, &app.catalog);
+
+        assert_eq!(options[0].label, "2m");
+        assert_eq!(options[0].description, "Fix resume");
+        assert_eq!(options[0].value, "00000000-0000-4000-8000-000000000001");
+        assert_eq!(picker_label_width(&picker, &options), 3);
+    }
+
+    #[test]
+    fn escape_closes_the_session_picker() {
+        let mut app = app();
+        app.picker = Some(Picker::Session {
+            sessions: vec![phi_runtime::SessionInfo {
+                id: "00000000-0000-4000-8000-000000000001".into(),
+                updated_at: 0,
+                title: "Chat".into(),
+            }],
+            selected: 0,
+        });
+
+        app.on_picker_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        assert!(app.quit);
+        assert!(app.picker.is_none());
+    }
+
+    #[test]
+    fn ctrl_c_closes_the_session_picker() {
+        let mut app = app();
+        app.picker = Some(Picker::Session {
+            sessions: Vec::new(),
+            selected: 0,
+        });
+
+        app.on_picker_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+
+        assert!(app.quit);
+        assert!(app.picker.is_none());
+    }
+
+    #[test]
+    fn empty_session_picker_stays_open_on_enter() {
+        let mut app = app();
+        app.picker = Some(Picker::Session {
+            sessions: Vec::new(),
+            selected: 0,
+        });
+
+        app.on_picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert!(matches!(app.picker, Some(Picker::Session { .. })));
+        assert_eq!(app.transcript.last().unwrap().1, "No saved sessions.");
     }
 
     #[test]

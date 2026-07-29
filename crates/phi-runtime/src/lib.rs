@@ -18,6 +18,7 @@ use uuid::Uuid;
 mod observability;
 
 pub use observability::Observability;
+pub use phi_core::session::SessionInfo;
 pub use phi_protocol::{CommandInvocation, CommandSpec, ModelSpec, PickerOptionSpec};
 
 const MAX_EXECUTE_OUTPUT_BYTES: usize = 64 * 1024;
@@ -573,6 +574,10 @@ fn model_arguments(invocation: &CommandInvocation) -> Result<(&str, Option<&str>
 
 pub fn plugin_update_notice(_options: &RunOptions) -> Option<String> {
     None
+}
+
+pub fn session_history(options: &RunOptions, id: &str) -> Result<Vec<Value>> {
+    Ok(load_session_state(options, id)?.messages)
 }
 
 pub fn start(options: RunOptions, prompt: String) -> Handle {

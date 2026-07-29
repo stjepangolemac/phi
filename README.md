@@ -27,6 +27,7 @@ When Deno is absent, Phi reports the corresponding `brew install deno` command.
 ```sh
 phi
 phi run "Summarize this repository"
+phi resume
 phi resume SESSION_ID "Continue"
 phi --cwd /path/to/project run "Run the tests and explain failures"
 phi --config /path/to/config.js run "Hello"
@@ -34,7 +35,7 @@ phi --json status
 phi check-config
 ```
 
-The default starting directory is the process current directory. It is used for relative plugin paths and `process.exec`; absolute paths are unrestricted. The TUI supports steering, cancellation, durable resume, and model/reasoning/service-tier selection. Initial execution is full-auto: there is no approval or permission mode.
+The default starting directory is the process current directory. It is used for relative plugin paths and `process.exec`; absolute paths are unrestricted. `phi resume` opens a newest-first session picker; the explicit session-and-prompt form remains available for scripts. The TUI supports steering, cancellation, durable resume, and model/reasoning/service-tier selection. Initial execution is full-auto: there is no approval or permission mode.
 
 ## Configuration
 

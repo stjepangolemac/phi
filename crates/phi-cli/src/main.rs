@@ -27,8 +27,8 @@ enum Command {
         prompt: String,
     },
     Resume {
-        session: String,
-        prompt: String,
+        session: Option<String>,
+        prompt: Option<String>,
     },
     /// Serve one-shot agent requests over line-framed JSON-RPC on stdin/stdout.
     Rpc {
@@ -87,11 +87,18 @@ async fn run() -> Result<()> {
             }
         }
         Some(Command::Run { prompt }) => run_frontend(options(), prompt, cli.json).await,
-        Some(Command::Resume { session, prompt }) => {
-            let mut options = options();
-            options.session_id = Some(session);
-            run_frontend(options, prompt, cli.json).await
-        }
+        Some(Command::Resume { session, prompt }) => match (session, prompt) {
+            (None, None) => {
+                let sessions = phi_core::session::list(&home.sessions())?;
+                phi_tui::launch_resume_picker(options(), sessions).await
+            }
+            (Some(session), Some(prompt)) => {
+                let mut options = options();
+                options.session_id = Some(session);
+                run_frontend(options, prompt, cli.json).await
+            }
+            _ => bail!("usage: phi resume [SESSION_ID \"prompt\"]"),
+        },
         Some(Command::Rpc { session }) => {
             let mut options = options();
             options.session_id = session;
@@ -304,4 +311,36 @@ fn emit_json(value: &impl serde::Serialize) -> Result<()> {
     println!();
     std::io::stdout().flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resume_accepts_interactive_and_explicit_forms() {
+        let interactive = Cli::try_parse_from(["phi", "resume"]).unwrap();
+        assert!(matches!(
+            interactive.command,
+            Some(Command::Resume {
+                session: None,
+                prompt: None
+            })
+        ));
+
+        let explicit = Cli::try_parse_from([
+            "phi",
+            "resume",
+            "00000000-0000-4000-8000-000000000000",
+            "Continue",
+        ])
+        .unwrap();
+        assert!(matches!(
+            explicit.command,
+            Some(Command::Resume {
+                session: Some(session),
+                prompt: Some(prompt)
+            }) if session == "00000000-0000-4000-8000-000000000000" && prompt == "Continue"
+        ));
+    }
 }
