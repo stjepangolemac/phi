@@ -1210,6 +1210,20 @@ fn compute_error(code: &str, message: impl std::fmt::Display) -> Value {
     json!({ "error": { "code": code, "message": message.to_string() } })
 }
 
+fn spawn_isolated_worker<T, F>(run: F) -> tokio::task::JoinHandle<Result<T>>
+where
+    T: Send + 'static,
+    F: FnOnce(&tokio::runtime::Runtime) -> Result<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("build compute runtime")?;
+        run(&runtime)
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_compute(
     job: Arc<ComputeJob>,
@@ -1279,8 +1293,7 @@ fn spawn_compute(
         let execution_host = Arc::clone(&host);
         let execution_capabilities = registry.capabilities.clone();
         let execution_cancellation = job.cancellation.clone();
-        let runtime = tokio::runtime::Handle::current();
-        let mut execution = tokio::task::spawn_blocking(move || {
+        let mut execution = spawn_isolated_worker(move |runtime| {
             runtime.block_on(phi_js::execute_with_dispatcher(
                 execution_host,
                 &execution_capabilities,
@@ -2868,6 +2881,45 @@ export default {
         let (left, right) = tokio::join!(left, right);
         assert!(left.is_ok(), "{left:?}");
         assert!(right.is_ok(), "{right:?}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn javascript_worker_polls_async_ops_on_the_isolate_thread() {
+        let cwd = tempfile::tempdir().unwrap();
+        let (_state, host, registry) = child_test_host(cwd.path()).await;
+        let mut capabilities = registry.capabilities;
+        capabilities.push(phi_js::CapabilitySpec {
+            name: "agent.run".into(),
+            signature: "agent(prompt, { label?, output? })".into(),
+            description: "test".into(),
+            returns: "test".into(),
+            errors: "test".into(),
+        });
+        let result = spawn_isolated_worker(move |runtime| {
+            let worker_thread = format!("{:?}", std::thread::current().id());
+            let core_handler: phi_js::CoreCapabilityHandler =
+                Arc::new(move |_name, _arguments, _emit| {
+                    Box::pin(async move { Ok(json!(format!("{:?}", std::thread::current().id()))) })
+                });
+            let cancellation = CancellationToken::new();
+            let result = runtime.block_on(phi_js::execute_with_dispatcher(
+                host,
+                &capabilities,
+                HashMap::new(),
+                r#"return await agent("report the operation-driver thread");"#,
+                &cancellation,
+                None,
+                Some(core_handler),
+            ))?;
+            anyhow::ensure!(
+                result == json!(worker_thread),
+                "async operation ran on {result}, not isolate thread {worker_thread}"
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+        result.unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]
