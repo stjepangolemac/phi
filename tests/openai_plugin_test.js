@@ -28,6 +28,9 @@ Deno.test("provider exposes exactly the compute lifecycle tools", () => {
   if (poll.parameters.properties.output.properties.bytes.minimum !== 1) {
     throw new Error("compute_poll bytes must be positive");
   }
+  if (poll.parameters.properties.waitMs.maximum !== 30000) {
+    throw new Error("compute_poll wait must be bounded at 30000ms");
+  }
 });
 
 function stream(...events) {

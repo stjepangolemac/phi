@@ -299,7 +299,7 @@ export function computeTools() {
         type: "object",
         properties: {
           jobId: { type: "string" },
-          waitMs: integer,
+          waitMs: { ...integer, maximum: 30000 },
           output: {
             type: "object",
             properties: {

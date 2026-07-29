@@ -26,6 +26,9 @@ const MAX_COMPUTE_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_CAPABILITY_OUTPUT_BYTES: usize = 64 * 1024;
 const DEFAULT_CAPABILITY_OUTPUT_BYTES: usize = 4096;
 const MAX_REQUESTED_CAPABILITY_OUTPUT_BYTES: usize = 60 * 1024;
+const MAX_POLL_WAIT_MS: u64 = 30_000;
+const MAX_VISIBLE_CAPABILITIES: usize = 64;
+const POLL_ENVELOPE_RESERVE_BYTES: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ComputeStatus {
@@ -1108,8 +1111,8 @@ async fn handle_compute_tool(
             else {
                 return compute_error("invalid_arguments", "jobId must be a non-empty string");
             };
-            let wait_ms = match optional_nonnegative(arguments.get("waitMs")) {
-                Ok(value) => value.unwrap_or(0),
+            let wait_ms = match parse_poll_wait(arguments.get("waitMs")) {
+                Ok(value) => value,
                 Err(message) => return compute_error("invalid_arguments", message),
             };
             let output = match parse_output_request(arguments.get("output")) {
@@ -1162,6 +1165,16 @@ fn optional_nonnegative(value: Option<&Value>) -> std::result::Result<Option<u64
     }
 }
 
+fn parse_poll_wait(value: Option<&Value>) -> std::result::Result<u64, String> {
+    let value = optional_nonnegative(value)
+        .map_err(str::to_owned)?
+        .unwrap_or(0);
+    if value > MAX_POLL_WAIT_MS {
+        return Err(format!("waitMs must not exceed {MAX_POLL_WAIT_MS}"));
+    }
+    Ok(value)
+}
+
 fn parse_output_request(
     value: Option<&Value>,
 ) -> std::result::Result<Option<(String, usize)>, &'static str> {
@@ -1212,7 +1225,7 @@ fn spawn_compute(
     let session_log = home_for_config(&options.config_path)
         .ok()
         .and_then(|home| phi_core::session::Session::open(&home.sessions(), &session_id).ok());
-    tokio::task::spawn_local(async move {
+    tokio::spawn(async move {
         let (capability_tx, mut capability_rx) = mpsc::unbounded_channel();
         let child_host = Arc::clone(&host);
         let child_registry = registry.clone();
@@ -1315,10 +1328,13 @@ fn spawn_compute(
         } else {
             match result {
                 Ok(value) => {
-                    let (value, _) = limit_compute_output(value, &[]).unwrap_or_else(|error| {
-                        (compute_error("serialization_failed", error), String::new())
-                    });
                     inner.status = ComputeStatus::Completed;
+                    let base = base_job_snapshot(&job, &inner);
+                    let result_limit = poll_result_limit(&base);
+                    let (value, _) =
+                        limit_compute_output_to(value, result_limit).unwrap_or_else(|error| {
+                            (compute_error("serialization_failed", error), String::new())
+                        });
                     inner.result = Some(value);
                 }
                 Err(error) => {
@@ -1518,29 +1534,7 @@ async fn wait_for_job(job: &ComputeJob, timeout: Option<Duration>) {
 
 async fn job_snapshot(job: &ComputeJob, output: Option<(String, usize)>) -> Value {
     let state = job.state.lock().await;
-    let mut visible = state
-        .capabilities
-        .iter()
-        .filter(|capability| capability.status == "running")
-        .collect::<Vec<_>>();
-    for capability in state.capabilities.iter().rev() {
-        if visible.len() >= 64 {
-            break;
-        }
-        if capability.status != "running" {
-            visible.push(capability);
-        }
-    }
-    visible.sort_by_key(|capability| capability.started);
-    let capabilities = visible.into_iter().map(|capability| json!({
-        "id": capability.id, "name": capability.name, "label": capability.label, "status": capability.status,
-        "durationMs": capability.duration_ms.unwrap_or_else(|| capability.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64),
-    })).collect::<Vec<_>>();
-    let mut snapshot = json!({
-        "jobId": job.id, "status": state.status.as_str(),
-        "durationMs": job.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
-        "capabilities": capabilities,
-    });
+    let mut snapshot = base_job_snapshot(job, &state);
     if let Some(result) = &state.result {
         snapshot["result"] = result.clone();
     }
@@ -1581,6 +1575,39 @@ async fn job_snapshot(job: &ComputeJob, output: Option<(String, usize)>) -> Valu
         });
     }
     snapshot
+}
+
+fn base_job_snapshot(job: &ComputeJob, state: &ComputeJobState) -> Value {
+    let total_capabilities = state.capabilities.len();
+    let running_capabilities = state
+        .capabilities
+        .iter()
+        .filter(|capability| capability.status == "running")
+        .count();
+    let mut visible = state
+        .capabilities
+        .iter()
+        .rev()
+        .take(MAX_VISIBLE_CAPABILITIES)
+        .collect::<Vec<_>>();
+    visible.sort_by_key(|capability| capability.started);
+    let capabilities = visible.into_iter().map(|capability| json!({
+        "id": capability.id, "name": capability.name, "label": capability.label, "status": capability.status,
+        "durationMs": capability.duration_ms.unwrap_or_else(|| capability.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64),
+    })).collect::<Vec<_>>();
+    json!({
+        "jobId": job.id, "status": state.status.as_str(),
+        "durationMs": job.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+        "capabilities": capabilities,
+        "capabilityCounts": { "total": total_capabilities, "running": running_capabilities },
+        "capabilitiesOmitted": total_capabilities.saturating_sub(MAX_VISIBLE_CAPABILITIES),
+    })
+}
+
+fn poll_result_limit(snapshot: &Value) -> usize {
+    let base_bytes =
+        serde_json::to_vec(snapshot).map_or(MAX_COMPUTE_OUTPUT_BYTES, |value| value.len());
+    MAX_COMPUTE_OUTPUT_BYTES.saturating_sub(base_bytes.saturating_add(POLL_ENVELOPE_RESERVE_BYTES))
 }
 
 fn compute_completion_message(job_id: &str) -> Value {
@@ -1741,11 +1768,67 @@ async fn child_agent_loop(
     cancellation: &CancellationToken,
     output: Option<&phi_js::CapabilityEmitter>,
 ) -> std::result::Result<Value, String> {
+    let child_cancellation = cancellation.child_token();
+    let jobs = Arc::new(Mutex::new(HashMap::new()));
+    let result = child_agent_loop_inner(
+        host,
+        registry,
+        workspace,
+        child_id,
+        model,
+        reasoning,
+        service_tier,
+        prompt,
+        output_schema,
+        &child_cancellation,
+        output,
+        Arc::clone(&jobs),
+    )
+    .await;
+    child_cancellation.cancel();
+    let jobs = jobs.lock().await.values().cloned().collect::<Vec<_>>();
+    for job in jobs {
+        wait_for_job(&job, None).await;
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn child_agent_loop_inner(
+    host: Arc<PluginHost>,
+    registry: &Registry,
+    workspace: &Path,
+    child_id: &str,
+    model: &str,
+    reasoning: &str,
+    service_tier: &str,
+    prompt: String,
+    output_schema: Option<&Value>,
+    cancellation: &CancellationToken,
+    output: Option<&phi_js::CapabilityEmitter>,
+    jobs: Arc<Mutex<HashMap<String, Arc<ComputeJob>>>>,
+) -> std::result::Result<Value, String> {
     let mut messages = vec![json!({
         "kind": "message",
         "role": "user",
         "content": prompt,
     })];
+    let (completed, _completed_rx) = mpsc::unbounded_channel();
+    let (runtime_events, _runtime_events_rx) = mpsc::unbounded_channel();
+    let child_options = RunOptions {
+        workspace: workspace.to_owned(),
+        config_path: workspace.join(".phi-child-runtime"),
+        session_id: None,
+        output_schema: None,
+        observability: None,
+    };
+    let child_state = SessionState {
+        messages: Vec::new(),
+        model: model.to_owned(),
+        reasoning: reasoning.to_owned(),
+        service_tier: service_tier.to_owned(),
+        compactions: 0,
+    };
     loop {
         if cancellation.is_cancelled() {
             return Err(agent_error("cancelled", "parent call was cancelled"));
@@ -1820,77 +1903,49 @@ async fn child_agent_loop(
             };
         }
         for call in provider.tool_calls {
-            if call.name != "compute" {
+            if !matches!(
+                call.name.as_str(),
+                "compute" | "compute_poll" | "compute_cancel"
+            ) {
                 return Err(agent_error(
                     "provider_failure",
                     format!("provider requested unsupported tool: {}", call.name),
                 ));
             }
-            let arguments: Value = serde_json::from_str(&call.arguments).map_err(|error| {
+            let arguments = serde_json::from_str(&call.arguments).map_err(|error| {
                 agent_error(
                     "provider_failure",
-                    format!("invalid compute arguments: {error}"),
+                    format!("invalid {} arguments: {error}", call.name),
                 )
             })?;
-            let code = arguments["code"].as_str().ok_or_else(|| {
-                agent_error("provider_failure", "compute requires a string code field")
-            })?;
-            let core_values = HashMap::from([(
-                "phi.session".into(),
-                json!({
-                    "id": child_id,
-                    "cwd": workspace,
-                    "model": model,
-                    "reasoning": reasoning,
-                    "serviceTier": service_tier,
-                }),
-            )]);
-            let result = execute_child_javascript(
+            let value = handle_compute_tool(
+                &call.name,
+                arguments,
                 Arc::clone(&host),
-                registry.capabilities.clone(),
-                core_values,
-                code.to_owned(),
-                cancellation.clone(),
+                registry,
+                &child_options,
+                &child_state,
+                child_id,
+                &call.call_id,
+                cancellation,
+                Arc::clone(&jobs),
+                completed.clone(),
+                runtime_events.clone(),
             )
             .await;
-            let value = match result {
-                Ok(value) => value,
-                Err(_) if cancellation.is_cancelled() => {
-                    return Err(agent_error("cancelled", "parent call was cancelled"));
-                }
-                Err(error) => json!({ "error": format!("{error:#}") }),
-            };
+            if cancellation.is_cancelled() {
+                return Err(agent_error("cancelled", "parent call was cancelled"));
+            }
             let (_, text) = limit_compute_output(value, &[])
                 .map_err(|error| agent_error("provider_failure", format!("{error:#}")))?;
             messages.push(json!({
                 "kind": "tool_result",
                 "call_id": call.call_id,
-                "name": "compute",
+                "name": call.name,
                 "content": text,
             }));
         }
     }
-}
-
-async fn execute_child_javascript(
-    host: Arc<PluginHost>,
-    capabilities: Vec<phi_js::CapabilitySpec>,
-    core_values: HashMap<String, Value>,
-    code: String,
-    cancellation: CancellationToken,
-) -> Result<Value> {
-    let runtime = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || {
-        runtime.block_on(phi_js::execute(
-            host,
-            &capabilities,
-            core_values,
-            &code,
-            &cancellation,
-        ))
-    })
-    .await
-    .context("child JavaScript worker stopped")?
 }
 
 fn classify_child_error(message: String, cancellation: &CancellationToken) -> String {
@@ -2305,8 +2360,20 @@ fn host_runtime_event(name: &str, value: Value) -> Option<RuntimeEvent> {
 }
 
 fn limit_compute_output(result: Value, capabilities: &[String]) -> Result<(Value, String)> {
+    limit_compute_output_with_capabilities(result, MAX_COMPUTE_OUTPUT_BYTES, capabilities)
+}
+
+fn limit_compute_output_to(result: Value, limit: usize) -> Result<(Value, String)> {
+    limit_compute_output_with_capabilities(result, limit, &[])
+}
+
+fn limit_compute_output_with_capabilities(
+    result: Value,
+    limit: usize,
+    capabilities: &[String],
+) -> Result<(Value, String)> {
     let text = serde_json::to_string(&result)?;
-    if text.len() <= MAX_COMPUTE_OUTPUT_BYTES {
+    if text.len() <= limit {
         return Ok((result, text));
     }
     let actual_bytes = text.len();
@@ -2314,9 +2381,9 @@ fn limit_compute_output(result: Value, capabilities: &[String]) -> Result<(Value
         "error": {
             "code": "compute_output_too_large",
             "message": format!(
-                "compute result is {actual_bytes} bytes; the limit is {MAX_COMPUTE_OUTPUT_BYTES} bytes"
+                "compute result is {actual_bytes} bytes; the limit is {limit} bytes"
             ),
-            "limitBytes": MAX_COMPUTE_OUTPUT_BYTES,
+            "limitBytes": limit,
             "actualBytes": actual_bytes,
             "capabilities": capabilities,
             "guidance": "Filter, summarize, paginate, or read a narrower range, then retry."
@@ -2593,6 +2660,32 @@ export default {
         if (prompt === "refusal") throw new Error("[agent.refusal] no");
         if (prompt === "incomplete") throw new Error("response incomplete");
         const results = params.messages.filter((message) => message.kind === "tool_result");
+        if (prompt === "child-lifecycle") {
+          if (results.length === 0) return {
+            toolCalls: [{ callId: "detach", name: "compute", arguments: JSON.stringify({
+              code: "return await fixture.read({delayMs: 100});", detachAfterMs: 0,
+            }) }], messages: [],
+          };
+          if (results.length === 1) return {
+            toolCalls: [{ callId: "poll", name: "compute_poll", arguments: JSON.stringify({
+              jobId: JSON.parse(results[0].content).jobId, waitMs: 1000,
+            }) }], messages: [],
+          };
+          return { output: results[1].content, turnComplete: true, messages: [] };
+        }
+        if (prompt === "child-cancel") {
+          if (results.length === 0) return {
+            toolCalls: [{ callId: "detach", name: "compute", arguments: JSON.stringify({
+              code: "while (true) {}", detachAfterMs: 0,
+            }) }], messages: [],
+          };
+          if (results.length === 1) return {
+            toolCalls: [{ callId: "cancel", name: "compute_cancel", arguments: JSON.stringify({
+              jobId: JSON.parse(results[0].content).jobId,
+            }) }], messages: [],
+          };
+          return { output: results[1].content, turnComplete: true, messages: [] };
+        }
         if (results.length === 0) {
           return {
             toolCalls: [{ callId: "first", name: "compute", arguments: JSON.stringify({ code: "return await fixture.read();" }) }],
@@ -2717,6 +2810,30 @@ export default {
         .await
         .unwrap();
         assert_eq!(structured, json!({ "answer": "ok" }));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn child_agents_share_compute_detach_poll_and_cancel_semantics() {
+        let cwd = tempfile::tempdir().unwrap();
+        let (_state, host, registry) = child_test_host(cwd.path()).await;
+        let completed = run_test_child(
+            Arc::clone(&host),
+            registry.clone(),
+            cwd.path(),
+            "child-lifecycle",
+            None,
+        )
+        .await
+        .unwrap();
+        let completed: Value = serde_json::from_str(completed.as_str().unwrap()).unwrap();
+        assert_eq!(completed["status"], "completed");
+        assert_eq!(completed["result"]["value"], "isolated");
+
+        let cancelled = run_test_child(host, registry, cwd.path(), "child-cancel", None)
+            .await
+            .unwrap();
+        let cancelled: Value = serde_json::from_str(cancelled.as_str().unwrap()).unwrap();
+        assert_eq!(cancelled["status"], "cancelled");
     }
 
     #[tokio::test]
@@ -3079,6 +3196,83 @@ export default {
             .1,
             MAX_REQUESTED_CAPABILITY_OUTPUT_BYTES
         );
+    }
+
+    #[test]
+    fn poll_wait_is_bounded_at_thirty_seconds() {
+        assert_eq!(parse_poll_wait(None).unwrap(), 0);
+        assert_eq!(
+            parse_poll_wait(Some(&json!(MAX_POLL_WAIT_MS))).unwrap(),
+            MAX_POLL_WAIT_MS
+        );
+        assert!(parse_poll_wait(Some(&json!(MAX_POLL_WAIT_MS + 1))).is_err());
+    }
+
+    #[test]
+    fn retained_result_limit_accepts_below_and_at_but_rejects_above() {
+        let limit = 1024;
+        for (bytes, accepted) in [(limit - 1, true), (limit, true), (limit + 1, false)] {
+            let value = json!("x".repeat(bytes - 2));
+            let (result, text) = limit_compute_output_to(value.clone(), limit).unwrap();
+            assert!(text.len() <= limit);
+            if accepted {
+                assert_eq!(result, value);
+            } else {
+                assert_eq!(result["error"]["code"], "compute_output_too_large");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_poll_envelope_and_active_metadata_are_hard_bounded() {
+        let capabilities = (0..100)
+            .map(|index| CapabilityInvocation {
+                id: format!("cap-{index}"),
+                name: "fixture.read".into(),
+                label: format!("fixture.read {index}"),
+                started: Instant::now(),
+                duration_ms: None,
+                status: "running",
+                output: VecDeque::new(),
+                output_bytes: 0,
+                overwritten: false,
+            })
+            .collect();
+        let job = ComputeJob {
+            id: "compute-many".into(),
+            execution_id: "tool-many".into(),
+            started: Instant::now(),
+            cancellation: CancellationToken::new(),
+            state: Mutex::new(ComputeJobState {
+                status: ComputeStatus::Completed,
+                result: None,
+                error: None,
+                capabilities,
+            }),
+            changed: Notify::new(),
+        };
+        {
+            let mut state = job.state.lock().await;
+            let limit = poll_result_limit(&base_job_snapshot(&job, &state));
+            state.result = Some(
+                limit_compute_output_to(json!("x".repeat(MAX_COMPUTE_OUTPUT_BYTES - 2)), limit)
+                    .unwrap()
+                    .0,
+            );
+        }
+        let snapshot = job_snapshot(&job, None).await;
+        assert_eq!(
+            snapshot["capabilities"].as_array().unwrap().len(),
+            MAX_VISIBLE_CAPABILITIES
+        );
+        assert_eq!(snapshot["capabilityCounts"]["total"], 100);
+        assert_eq!(snapshot["capabilityCounts"]["running"], 100);
+        assert_eq!(snapshot["capabilitiesOmitted"], 36);
+        assert_eq!(
+            snapshot["result"]["error"]["code"],
+            "compute_output_too_large"
+        );
+        assert!(serde_json::to_vec(&snapshot).unwrap().len() <= MAX_COMPUTE_OUTPUT_BYTES);
     }
 
     #[tokio::test(flavor = "current_thread")]

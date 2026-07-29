@@ -1,0 +1,53 @@
+import { execute } from "../plugins/process/plugin.js";
+
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function isAlive(pid) {
+  const status = await new Deno.Command("kill", {
+    args: ["-0", String(pid)],
+    stdout: "null",
+    stderr: "null",
+  }).output();
+  return status.success;
+}
+
+Deno.test("exec cancellation force-kills and reaps TERM-resistant descendants", async () => {
+  const controller = new AbortController();
+  let output = "";
+  const running = execute(
+    `trap '' TERM; echo parent=$$; sh -c 'trap "" TERM; echo child=$$; while :; do sleep 1; done' & wait`,
+    undefined,
+    {
+      cwd: Deno.cwd(),
+      signal: controller.signal,
+      emit(_channel, text) {
+        output += text;
+        if (output.includes("parent=") && output.includes("child=")) {
+          controller.abort();
+        }
+      },
+    },
+  );
+  let cancelled = false;
+  try {
+    await Promise.race([
+      running,
+      delay(4000).then(() => {
+        throw new Error("cancellation timed out");
+      }),
+    ]);
+  } catch (error) {
+    if (error.message === "cancellation timed out") throw error;
+    cancelled = true;
+  }
+  if (!cancelled) throw new Error("cancelled exec unexpectedly succeeded");
+
+  const pids = [...output.matchAll(/(?:parent|child)=(\d+)/g)]
+    .map((match) => Number(match[1]));
+  if (pids.length !== 2) throw new Error(`missing process IDs in ${output}`);
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    if (!(await Promise.all(pids.map(isAlive))).some(Boolean)) return;
+    await delay(50);
+  }
+  throw new Error(`processes survived cancellation: ${pids.join(", ")}`);
+});

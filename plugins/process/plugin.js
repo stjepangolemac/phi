@@ -21,7 +21,59 @@ async function drain(stream, field, result, emit) {
   }
 }
 
-async function execute(command, stdin, context) {
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function directChildren(pid) {
+  try {
+    const listed = await new Deno.Command("pgrep", {
+      args: ["-P", String(pid)],
+      stdout: "piped",
+      stderr: "null",
+    }).output();
+    return new TextDecoder().decode(listed.stdout).trim().split("\n")
+      .filter(Boolean).map(Number).filter(Number.isSafeInteger);
+  } catch {
+    // The process may already have exited, or pgrep may be unavailable.
+    return [];
+  }
+}
+
+async function descendants(
+  pid,
+  found = new Set(),
+  deadline = Date.now() + 200,
+) {
+  if (found.size >= 4096 || Date.now() >= deadline) return found;
+  for (const child of await directChildren(pid)) {
+    if (found.has(child) || found.size >= 4096 || Date.now() >= deadline) break;
+    found.add(child);
+    await descendants(child, found, deadline);
+  }
+  return found;
+}
+
+function signalAll(pids, signal) {
+  for (const pid of pids) {
+    try {
+      Deno.kill(pid, signal);
+    } catch {
+      // Races with normal completion are expected.
+    }
+  }
+}
+
+async function terminateTree(pid) {
+  const found = await descendants(pid);
+  signalAll([...found].reverse(), "SIGTERM");
+  signalAll([pid], "SIGTERM");
+  await delay(300);
+  // A TERM-resistant parent can create another child during the grace period.
+  await descendants(pid, found);
+  signalAll([...found].reverse(), "SIGKILL");
+  signalAll([pid], "SIGKILL");
+}
+
+export async function execute(command, stdin, context) {
   const shell = Deno.env.get("SHELL") || "/bin/sh";
   const child = new Deno.Command(shell, {
     cwd: context.cwd,
@@ -30,26 +82,9 @@ async function execute(command, stdin, context) {
     stdout: "piped",
     stderr: "piped",
   }).spawn();
-  const terminateTree = async (pid) => {
-    try {
-      const listed = await new Deno.Command("pgrep", {
-        args: ["-P", String(pid)],
-        stdout: "piped",
-        stderr: "null",
-      }).output();
-      const children = new TextDecoder().decode(listed.stdout).trim()
-        .split("\n").filter(Boolean).map(Number).filter(Number.isSafeInteger);
-      await Promise.all(children.map(terminateTree));
-    } catch {
-      // The process may already have exited, or pgrep may be unavailable.
-    }
-    try {
-      Deno.kill(pid, "SIGTERM");
-    } catch {
-      // Races with normal completion are expected.
-    }
-  };
-  const abort = () => void terminateTree(child.pid);
+  let resolveAbort;
+  const aborted = new Promise((resolve) => resolveAbort = resolve);
+  const abort = () => resolveAbort();
   context.signal.addEventListener("abort", abort, { once: true });
   const result = { stdout: "", stderr: "" };
   const input = stdin === undefined ? Promise.resolve() : (async () => {
@@ -60,21 +95,36 @@ async function execute(command, stdin, context) {
       await writer.close();
     }
   })();
-  let status;
+  const status = child.status;
+  const completion = Promise.allSettled([
+    status,
+    input,
+    drain(child.stdout, "stdout", result, context.emit),
+    drain(child.stderr, "stderr", result, context.emit),
+  ]);
+  let settled;
   try {
-    [status] = await Promise.all([
-      child.status,
-      input,
-      drain(child.stdout, "stdout", result, context.emit),
-      drain(child.stderr, "stderr", result, context.emit),
+    const wasAborted = await Promise.race([
+      completion.then(() => false),
+      aborted.then(() => true),
     ]);
+    if (wasAborted || context.signal.aborted) {
+      await terminateTree(child.pid);
+      // SIGKILL closes the pipes and makes child.status reap the shell. Keep a
+      // final bound so cancellation cannot wedge the plugin host indefinitely.
+      await Promise.race([completion, delay(1500)]);
+      context.signal.throwIfAborted();
+    }
+    settled = await completion;
+    const failure = settled.find((entry) => entry.status === "rejected");
+    if (failure) throw failure.reason;
     context.signal.throwIfAborted();
   } finally {
     context.signal.removeEventListener("abort", abort);
   }
   return {
-    success: status.success,
-    exitCode: status.code,
+    success: settled[0].value.success,
+    exitCode: settled[0].value.code,
     stdout: result.stdout,
     stderr: result.stderr,
   };
