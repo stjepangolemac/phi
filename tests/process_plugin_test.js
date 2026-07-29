@@ -51,3 +51,39 @@ Deno.test("exec cancellation force-kills and reaps TERM-resistant descendants", 
   }
   throw new Error(`processes survived cancellation: ${pids.join(", ")}`);
 });
+
+Deno.test("exec cancellation kills resistant background child after shell exits", async () => {
+  const controller = new AbortController();
+  let output = "";
+  const running = execute(
+    `echo shell=$$; sh -c 'trap "" TERM; echo child=$$; while :; do sleep 1; done' & exit 0`,
+    undefined,
+    {
+      cwd: Deno.cwd(),
+      signal: controller.signal,
+      emit(_channel, text) {
+        output += text;
+        if (output.includes("shell=") && output.includes("child=")) {
+          setTimeout(() => controller.abort(), 50);
+        }
+      },
+    },
+  );
+  let cancelled = false;
+  await Promise.race([
+    running.catch(() => cancelled = true),
+    delay(4000).then(() => {
+      throw new Error("cancellation timed out");
+    }),
+  ]);
+  if (!cancelled) throw new Error("cancelled exec unexpectedly succeeded");
+
+  const pids = [...output.matchAll(/(?:shell|child)=(\d+)/g)]
+    .map((match) => Number(match[1]));
+  if (pids.length !== 2) throw new Error(`missing process IDs in ${output}`);
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    if (!(await Promise.all(pids.map(isAlive))).some(Boolean)) return;
+    await delay(50);
+  }
+  throw new Error(`processes survived cancellation: ${pids.join(", ")}`);
+});

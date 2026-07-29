@@ -39,7 +39,11 @@ let registry;
 
 function write(message) {
   try {
-    Deno.stdout.writeSync(encoder.encode(`${JSON.stringify(message)}\n`));
+    const bytes = encoder.encode(`${JSON.stringify(message)}\n`);
+    let offset = 0;
+    while (offset < bytes.byteLength) {
+      offset += Deno.stdout.writeSync(bytes.subarray(offset));
+    }
   } catch (error) {
     if (error instanceof Deno.errors.BrokenPipe) Deno.exit(0);
     throw error;

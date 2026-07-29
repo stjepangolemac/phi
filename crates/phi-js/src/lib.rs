@@ -1057,6 +1057,29 @@ return results.map(result => result.status);
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn host_writes_responses_larger_than_the_pipe_buffer() {
+        let cwd = tempfile::tempdir().unwrap();
+        let content = "x".repeat(128 * 1024);
+        std::fs::write(cwd.path().join("large.txt"), &content).unwrap();
+        let (_state, host) = host(cwd.path()).await;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            host.request(
+                "capability.call",
+                serde_json::json!({
+                    "name": "files.read",
+                    "arguments": { "path": "large.txt" }
+                }),
+                &CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("large host response should not hang")
+        .unwrap();
+        assert_eq!(result["content"], content);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn reload_rebuilds_the_registry_from_current_config() {
         let cwd = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();

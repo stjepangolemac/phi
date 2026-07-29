@@ -1177,7 +1177,7 @@ fn parse_poll_wait(value: Option<&Value>) -> std::result::Result<u64, String> {
 
 fn parse_output_request(
     value: Option<&Value>,
-) -> std::result::Result<Option<(String, usize)>, &'static str> {
+) -> std::result::Result<Option<(String, u64, usize)>, &'static str> {
     let Some(value) = value else { return Ok(None) };
     let Some(output) = value.as_object() else {
         return Err("output must be an object");
@@ -1192,17 +1192,19 @@ fn parse_output_request(
     else {
         return Err("output.capabilityId must be a non-empty string");
     };
-    let bytes = match output.get("bytes") {
-        None => DEFAULT_CAPABILITY_OUTPUT_BYTES,
+    let requested_bytes = match output.get("bytes") {
+        None => DEFAULT_CAPABILITY_OUTPUT_BYTES as u64,
         Some(value) => value
             .as_u64()
-            .and_then(|value| usize::try_from(value).ok())
             .filter(|value| *value > 0)
             .ok_or("output.bytes must be a positive integer")?,
     };
     Ok(Some((
         id.to_owned(),
-        bytes.min(MAX_REQUESTED_CAPABILITY_OUTPUT_BYTES),
+        requested_bytes,
+        usize::try_from(requested_bytes)
+            .unwrap_or(usize::MAX)
+            .min(MAX_REQUESTED_CAPABILITY_OUTPUT_BYTES),
     )))
 }
 
@@ -1545,7 +1547,7 @@ async fn wait_for_job(job: &ComputeJob, timeout: Option<Duration>) {
     }
 }
 
-async fn job_snapshot(job: &ComputeJob, output: Option<(String, usize)>) -> Value {
+async fn job_snapshot(job: &ComputeJob, output: Option<(String, u64, usize)>) -> Value {
     let state = job.state.lock().await;
     let mut snapshot = base_job_snapshot(job, &state);
     if let Some(result) = &state.result {
@@ -1554,7 +1556,7 @@ async fn job_snapshot(job: &ComputeJob, output: Option<(String, usize)>) -> Valu
     if let Some(error) = &state.error {
         snapshot["error"] = Value::String(error.clone());
     }
-    if let Some((id, bytes)) = output {
+    if let Some((id, requested_bytes, bytes)) = output {
         let Some(capability) = state.capabilities.iter().find(|value| value.id == id) else {
             return compute_error("capability_not_found", "unknown capability invocation");
         };
@@ -1584,7 +1586,9 @@ async fn job_snapshot(job: &ComputeJob, output: Option<(String, usize)>) -> Valu
             "capabilityId": capability.id, "stdout": stdout.concat(), "stderr": stderr.concat(),
             "overwritten": capability.overwritten, "omitted": capability.output_bytes > selected_bytes,
             "retainedBytes": capability.output_bytes, "selectedBytes": selected_bytes,
-            "requestedBytes": bytes, "requestCapped": selection_bytes < bytes,
+            "requestedBytes": requested_bytes,
+            "requestCapped": selection_bytes
+                < usize::try_from(requested_bytes).unwrap_or(usize::MAX),
         });
     }
     snapshot
@@ -3224,11 +3228,24 @@ export default {
             }),
             changed: Notify::new(),
         };
-        let value = job_snapshot(&job, Some(("cap-test".into(), 6))).await;
+        let value = job_snapshot(&job, Some(("cap-test".into(), 6, 6))).await;
         assert_eq!(value["output"]["stdout"], "new");
         assert_eq!(value["output"]["selectedBytes"], 3);
         assert_eq!(value["output"]["overwritten"], true);
         assert_eq!(value["output"]["omitted"], true);
+
+        let requested = MAX_REQUESTED_CAPABILITY_OUTPUT_BYTES as u64 + 1;
+        let value = job_snapshot(
+            &job,
+            Some((
+                "cap-test".into(),
+                requested,
+                MAX_REQUESTED_CAPABILITY_OUTPUT_BYTES,
+            )),
+        )
+        .await;
+        assert_eq!(value["output"]["requestedBytes"], requested);
+        assert_eq!(value["output"]["requestCapped"], true);
     }
 
     #[test]
@@ -3239,15 +3256,14 @@ export default {
             })))
             .is_err()
         );
-        assert_eq!(
-            parse_output_request(Some(&json!({
-                "capabilityId": "cap", "bytes": usize::MAX
-            })))
-            .unwrap()
-            .unwrap()
-            .1,
-            MAX_REQUESTED_CAPABILITY_OUTPUT_BYTES
-        );
+        let requested = MAX_REQUESTED_CAPABILITY_OUTPUT_BYTES as u64 + 1;
+        let parsed = parse_output_request(Some(&json!({
+            "capabilityId": "cap", "bytes": requested
+        })))
+        .unwrap()
+        .unwrap();
+        assert_eq!(parsed.1, requested);
+        assert_eq!(parsed.2, MAX_REQUESTED_CAPABILITY_OUTPUT_BYTES);
     }
 
     #[test]

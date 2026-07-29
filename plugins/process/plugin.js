@@ -23,61 +23,41 @@ async function drain(stream, field, result, emit) {
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function directChildren(pid) {
+function signal(pid, name) {
   try {
-    const listed = await new Deno.Command("pgrep", {
-      args: ["-P", String(pid)],
-      stdout: "piped",
-      stderr: "null",
-    }).output();
-    return new TextDecoder().decode(listed.stdout).trim().split("\n")
-      .filter(Boolean).map(Number).filter(Number.isSafeInteger);
+    Deno.kill(pid, name);
   } catch {
-    // The process may already have exited, or pgrep may be unavailable.
-    return [];
+    // Races with normal completion are expected.
   }
 }
 
-async function descendants(
-  pid,
-  found = new Set(),
-  deadline = Date.now() + 200,
-) {
-  if (found.size >= 4096 || Date.now() >= deadline) return found;
-  for (const child of await directChildren(pid)) {
-    if (found.has(child) || found.size >= 4096 || Date.now() >= deadline) break;
-    found.add(child);
-    await descendants(child, found, deadline);
-  }
-  return found;
-}
-
-function signalAll(pids, signal) {
-  for (const pid of pids) {
-    try {
-      Deno.kill(pid, signal);
-    } catch {
-      // Races with normal completion are expected.
-    }
-  }
-}
-
-async function terminateTree(pid) {
-  const found = await descendants(pid);
-  signalAll([...found].reverse(), "SIGTERM");
-  signalAll([pid], "SIGTERM");
+async function terminateGroup(child, groupReady) {
+  // The supervisor reports the job-control process group before waiting. It
+  // remains a valid target when the command shell exits before a descendant.
+  const group = await groupReady;
+  if (group !== null) signal(-group, "SIGTERM");
+  signal(child.pid, "SIGTERM");
   await delay(300);
-  // A TERM-resistant parent can create another child during the grace period.
-  await descendants(pid, found);
-  signalAll([...found].reverse(), "SIGKILL");
-  signalAll([pid], "SIGKILL");
+  if (group !== null) signal(-group, "SIGKILL");
+  signal(child.pid, "SIGKILL");
 }
 
 export async function execute(command, stdin, context) {
   const shell = Deno.env.get("SHELL") || "/bin/sh";
-  const child = new Deno.Command(shell, {
+  const marker = `\x1ephi-pgid:${crypto.randomUUID()}:`;
+  const supervisor = [
+    "set -m",
+    "group=",
+    `trap '[ -z "$group" ] || kill -TERM -- "-$group" 2>/dev/null' TERM INT HUP`,
+    '"$1" -lc "$2" &',
+    "group=$!",
+    "set +m",
+    String.raw`printf '%s%s\036\n' "$3" "$group" >&2`,
+    'wait "$group"',
+  ].join("\n");
+  const child = new Deno.Command("/bin/sh", {
     cwd: context.cwd,
-    args: ["-lc", command],
+    args: ["-c", supervisor, "phi-process-supervisor", shell, command, marker],
     stdin: stdin === undefined ? "null" : "piped",
     stdout: "piped",
     stderr: "piped",
@@ -87,6 +67,41 @@ export async function execute(command, stdin, context) {
   const abort = () => resolveAbort();
   context.signal.addEventListener("abort", abort, { once: true });
   const result = { stdout: "", stderr: "" };
+  let resolveGroup;
+  const groupReady = new Promise((resolve) => resolveGroup = resolve);
+  let pendingStderr = "";
+  let groupReported = false;
+  const stderrResult = { stderr: "" };
+  const emitStderr = (text) => {
+    result.stderr += text;
+    context.emit("stderr", text);
+  };
+  const drainStderr = drain(
+    child.stderr,
+    "stderr",
+    stderrResult,
+    (_field, text) => {
+      if (groupReported) {
+        emitStderr(text);
+        return;
+      }
+      pendingStderr += text;
+      const start = pendingStderr.indexOf(marker);
+      if (start < 0) return;
+      const end = pendingStderr.indexOf("\x1e\n", start + marker.length);
+      if (end < 0) return;
+      const group = Number(pendingStderr.slice(start + marker.length, end));
+      const visible = pendingStderr.slice(0, start) +
+        pendingStderr.slice(end + 2);
+      pendingStderr = "";
+      groupReported = true;
+      resolveGroup(Number.isSafeInteger(group) && group > 0 ? group : null);
+      if (visible) emitStderr(visible);
+    },
+  ).finally(() => {
+    if (pendingStderr) emitStderr(pendingStderr);
+    resolveGroup(null);
+  });
   const input = stdin === undefined ? Promise.resolve() : (async () => {
     const writer = child.stdin.getWriter();
     try {
@@ -100,7 +115,7 @@ export async function execute(command, stdin, context) {
     status,
     input,
     drain(child.stdout, "stdout", result, context.emit),
-    drain(child.stderr, "stderr", result, context.emit),
+    drainStderr,
   ]);
   let settled;
   try {
@@ -109,10 +124,10 @@ export async function execute(command, stdin, context) {
       aborted.then(() => true),
     ]);
     if (wasAborted || context.signal.aborted) {
-      await terminateTree(child.pid);
-      // SIGKILL closes the pipes and makes child.status reap the shell. Keep a
-      // final bound so cancellation cannot wedge the plugin host indefinitely.
-      await Promise.race([completion, delay(1500)]);
+      await terminateGroup(child, groupReady);
+      // Group SIGKILL closes inherited pipes; completion reaps the supervisor
+      // and settles every stream and stdin operation.
+      await completion;
       context.signal.throwIfAborted();
     }
     settled = await completion;
