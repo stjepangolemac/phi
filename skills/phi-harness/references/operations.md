@@ -18,9 +18,12 @@ Use `--cwd PATH` to change the starting directory and `--config PATH` to select 
 ```sh
 phi
 phi run "prompt"
+phi resume
 phi resume SESSION_ID "prompt"
 phi rpc
 ```
+
+`phi resume` opens a newest-first interactive session picker. The explicit session-and-prompt form remains available for scripts and direct access.
 
 TUI commands are `/new`, `/model MODEL [REASONING] [SERVICE_TIER]`, `/reasoning LEVEL`, `/service-tier TIER`, and `/reload`. The picker supplies all three model settings together. Background processes are managed by the agent through `process.exec`, `process.poll`, and `process.kill`; completion is appended as a developer notification and automatically starts a continuation turn without waiting for user input. Completions received during an active turn are appended at the next generation opportunity. There is no approval mode, manual compaction, workflow, PTY, or skill command; discovered skills are selected from the generated prompt catalog and read with `files.read`. The catalog is regenerated with the active configuration, so later turns and resumed sessions can observe skill-file changes.
 
