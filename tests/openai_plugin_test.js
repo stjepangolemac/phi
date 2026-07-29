@@ -51,7 +51,7 @@ async function expectError(promise, expected) {
         }`,
       );
     }
-    return;
+    return error;
   }
   throw new Error(`expected ${JSON.stringify(expected)} error`);
 }
@@ -86,16 +86,34 @@ Deno.test("readSse rejects a premature close", async () => {
 });
 
 Deno.test("readSse reports failed and incomplete responses", async () => {
-  await expectError(
+  const failed = await expectError(
     readSse(
       stream({
         type: "response.failed",
-        response: { error: { message: "provider failed" } },
+        response: {
+          error: {
+            type: "server_error",
+            code: "upstream_failure",
+            param: "input[0]",
+            message: "provider failed",
+          },
+        },
       }),
       () => {},
     ),
     "provider failed",
   );
+  for (
+    const detail of [
+      'type="server_error"',
+      'code="upstream_failure"',
+      'param="input[0]"',
+    ]
+  ) {
+    if (!failed.message.includes(detail)) {
+      throw new Error(`missing ${detail} in ${failed.message}`);
+    }
+  }
   await expectError(
     readSse(
       stream({
@@ -109,10 +127,25 @@ Deno.test("readSse reports failed and incomplete responses", async () => {
 });
 
 Deno.test("readSse reports streaming errors", async () => {
-  await expectError(
-    readSse(stream({ type: "error", message: "stream failed" }), () => {}),
+  const failure = await expectError(
+    readSse(
+      stream({
+        type: "error",
+        error_type: "stream_error",
+        code: "server_overloaded",
+        param: null,
+        message: "stream failed",
+      }),
+      () => {},
+    ),
     "stream failed",
   );
+  if (
+    !failure.message.includes('type="stream_error"') ||
+    !failure.message.includes('code="server_overloaded"')
+  ) {
+    throw new Error(`missing stream error details in ${failure.message}`);
+  }
 });
 
 Deno.test("response phases separate commentary from turn completion", () => {

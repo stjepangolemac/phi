@@ -167,11 +167,27 @@ class ResponsesRequestError extends Error {
 }
 
 class ResponsesStreamError extends Error {
-  constructor(event, message, retryable, retryAfterMs) {
-    super(`OpenAI Responses ${event}: ${message}`);
+  constructor(event, failure) {
+    const details = [
+      ["type", failure.type],
+      ["code", failure.code],
+      ["param", failure.param],
+    ]
+      .filter(([, value]) => value != null)
+      .map(([name, value]) => `${name}=${JSON.stringify(value)}`)
+      .join(", ");
+    super(
+      `OpenAI Responses ${event}${
+        details ? ` (${details})` : ""
+      }: ${failure.message}`,
+    );
     this.name = "ResponsesStreamError";
-    this.retryKind = retryable ? "stream" : null;
-    this.retryAfterMs = retryAfterMs;
+    this.event = event;
+    this.errorType = failure.type;
+    this.code = failure.code;
+    this.param = failure.param;
+    this.retryKind = failure.retryable ? "stream" : null;
+    this.retryAfterMs = failure.retryAfterMs;
   }
 }
 
@@ -189,6 +205,9 @@ function responseFailure(event) {
     const code = event.code || event.type;
     return {
       message: event.message || code || "unknown streaming error",
+      type: event.error?.type ?? event.error_type,
+      code,
+      param: event.param,
       retryable: !NON_RETRYABLE_STREAM_CODES.has(code),
     };
   }
@@ -198,6 +217,9 @@ function responseFailure(event) {
     const code = error.code || error.type;
     return {
       message,
+      type: error.type,
+      code: error.code,
+      param: error.param,
       retryable: !NON_RETRYABLE_STREAM_CODES.has(code),
       retryAfterMs: code === "rate_limit_exceeded"
         ? retryDelayFromMessage(message)
@@ -238,12 +260,7 @@ export async function readSse(response, onEvent) {
     const event = JSON.parse(data);
     const failure = responseFailure(event);
     if (failure) {
-      throw new ResponsesStreamError(
-        event.type,
-        failure.message,
-        failure.retryable,
-        failure.retryAfterMs,
-      );
+      throw new ResponsesStreamError(event.type, failure);
     }
     if (event.type === "response.completed") completed = true;
     onEvent(event);
