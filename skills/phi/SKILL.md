@@ -5,7 +5,7 @@ description: Operate an installed Phi safely: inspect active runtime, configurat
 
 # Phi operator
 
-Use this skill to operate an installed Phi, not to develop Phi itself. **Always begin** an investigation or change with `phi --json status`. Its workspace, home, configuration path, and selected model are the active runtime facts.
+Use this skill to operate an installed Phi, not to develop Phi itself. **Always begin** an investigation or change with `phi --json status`. Its workspace, home, and configuration path are active runtime facts; its model, reasoning, and tier are new-session preference candidates, not active-conversation authority. Use `phi.session()` for an active conversation’s selection.
 
 Workflow: **inspect** status and the smallest safe metadata; **change** one explicitly selected configuration, preference, skill, or session input narrowly; **validate** configuration with `phi check-config`; **adopt** a valid configuration edit with `/reload` before the next open-conversation turn (or start a new turn/session); then **verify** status and the affected behavior. Never expose credentials or copy secret-bearing files into prompts, logs, or commits.
 

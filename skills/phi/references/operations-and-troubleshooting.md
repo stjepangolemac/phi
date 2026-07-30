@@ -11,5 +11,7 @@ Use inspect → cause → correct → verify. Start with `phi --json status` for
 | Skill missing/wrong | Check skills support, root, directory/name/frontmatter, precedence, symlink containment. | Correct canonical definition, validate, verify fresh chat. |
 | Resume/reload surprises | Separate durable messages, current config, preferences; inspect safe metadata. | Fix config, check it, reload or use intended session, confirm next turn. |
 | Work interrupted | Identify computation or use interface cancellation. | Cancel; inspect external targets for residual effects. |
+| Need diagnostics | Use an access-controlled file path: `PHI_LOG=/safe/path/phi.jsonl phi`; add `PHI_RUNTIME_EVENTS=1` only when sanitized runtime-event teeing is needed. | Keep logs private and bounded; `PHI_LOG=-` writes stdout, so never combine it with JSON or RPC output. |
+| Plugin host exited | Inspect affected targets and the host error before another operation; the interrupted call has uncertain effect. | Do not replay blindly. Phi restarts the host once and rebuilds its registry; after a second exit, restart Phi before retrying. |
 
 Prefer status, doctor, validation, bounded logs, and minimal reproduction over speculative edits. Keep private session/log paths out of shared reports when they reveal user details. If configuration, plugin, credentials, or session targets are ambiguous, stop for authorization. An edit succeeds only after exact runtime context and user-visible behavior are verified.
