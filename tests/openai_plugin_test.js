@@ -114,7 +114,7 @@ Deno.test("readSse reports failed and incomplete responses", async () => {
       throw new Error(`missing ${detail} in ${failed.message}`);
     }
   }
-  await expectError(
+  const incomplete = await expectError(
     readSse(
       stream({
         type: "response.incomplete",
@@ -124,6 +124,9 @@ Deno.test("readSse reports failed and incomplete responses", async () => {
     ),
     "max_output_tokens",
   );
+  if (incomplete.retryKind != null) {
+    throw new Error("incomplete response was classified for retry");
+  }
 });
 
 Deno.test("readSse reports streaming errors", async () => {
@@ -231,10 +234,9 @@ Deno.test("response accumulator reports refusals", () => {
   }
 });
 
-function retryable(kind, replaySafe = true) {
+function retryable(kind) {
   const error = new Error(`${kind} failed`);
   error.retryKind = kind;
-  error.replaySafe = replaySafe;
   return error;
 }
 
@@ -283,20 +285,93 @@ Deno.test("request retry returns the final error after exhaustion", async () => 
   if (attempts !== 5) throw new Error(`expected 5 attempts, got ${attempts}`);
 });
 
-Deno.test("stream retry requires safe replay", async () => {
+Deno.test("stream retry continues after output deltas", async () => {
+  const emitted = [];
+  let attempts = 0;
+  const result = await retryResponsesRequest(async () => {
+    attempts += 1;
+    if (attempts === 1) {
+      await readSse(
+        stream(
+          { type: "response.output_text.delta", delta: "partial" },
+          {
+            type: "response.failed",
+            response: {
+              error: { code: "service_unavailable_error", message: "retry" },
+            },
+          },
+        ),
+        (event) => {
+          if (event.type === "response.output_text.delta") {
+            emitted.push(event.delta);
+          }
+        },
+      );
+    }
+    return "done";
+  }, {
+    signal: new AbortController().signal,
+    sleep: () => {},
+  });
+  if (result !== "done" || attempts !== 2 || emitted.join("") !== "partial") {
+    throw new Error(
+      `unexpected result=${result} attempts=${attempts} emitted=${emitted}`,
+    );
+  }
+});
+
+Deno.test("stream retry returns the final error after exhaustion", async () => {
   let attempts = 0;
   await expectError(
     retryResponsesRequest(() => {
       attempts += 1;
-      throw retryable("stream", false);
+      throw retryable("stream");
     }, {
       signal: new AbortController().signal,
       sleep: () => {},
     }),
     "stream failed",
   );
-  if (attempts !== 1) {
-    throw new Error(`unsafe stream retried ${attempts} times`);
+  if (attempts !== 6) {
+    throw new Error(`expected 6 attempts, got ${attempts}`);
+  }
+});
+
+Deno.test("readSse classifies body disconnects for stream retry", async () => {
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(
+        new TextEncoder().encode(
+          `data: ${
+            JSON.stringify({ type: "response.output_text.delta", delta: "x" })
+          }\n\n`,
+        ),
+      );
+      controller.error(new TypeError("connection reset"));
+    },
+  });
+  const failure = await expectError(
+    readSse(new Response(body), () => {}),
+    "stream disconnected",
+  );
+  if (failure.retryKind !== "stream") {
+    throw new Error(`unexpected retry kind: ${failure.retryKind}`);
+  }
+});
+
+Deno.test("readSse preserves body cancellation", async () => {
+  const cancellation = new DOMException("cancelled", "AbortError");
+  const body = new ReadableStream({
+    start(controller) {
+      controller.error(cancellation);
+    },
+  });
+  const failure = await expectError(
+    readSse(new Response(body), () => {}),
+    "cancelled",
+  );
+  if (failure !== cancellation || failure.retryKind != null) {
+    throw new Error(`cancellation was reclassified: ${failure}`);
   }
 });
 
@@ -363,7 +438,6 @@ Deno.test("retryable stream error honors server delay", async () => {
   } catch (error) {
     failure = error;
   }
-  failure.replaySafe = true;
   const delays = [];
   let attempts = 0;
   await retryResponsesRequest(() => {
@@ -399,5 +473,52 @@ Deno.test("invalid request stream failures are not retried", async () => {
   }
   if (!failure || failure.retryKind != null) {
     throw new Error(`unexpected failure: ${failure}`);
+  }
+});
+
+Deno.test("capacity stream failures are not retried", async () => {
+  for (
+    const event of [
+      {
+        type: "response.failed",
+        response: {
+          error: {
+            code: "server_is_overloaded",
+            message: "capacity unavailable",
+          },
+        },
+      },
+      {
+        type: "error",
+        code: "slow_down",
+        message: "capacity unavailable",
+      },
+    ]
+  ) {
+    const failure = await expectError(
+      readSse(stream(event), () => {}),
+      "capacity unavailable",
+    );
+    if (failure.retryKind != null) {
+      throw new Error(`${failure.code} was classified for retry`);
+    }
+  }
+});
+
+Deno.test("generic service unavailable stream failures are retried", async () => {
+  for (const code of ["service_unavailable_error", "error"]) {
+    const failure = await expectError(
+      readSse(
+        stream({
+          type: "response.failed",
+          response: { error: { code, message: "transient failure" } },
+        }),
+        () => {},
+      ),
+      "transient failure",
+    );
+    if (failure.retryKind !== "stream") {
+      throw new Error(`${code} was not classified for stream retry`);
+    }
   }
 });

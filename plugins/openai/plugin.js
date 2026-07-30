@@ -16,7 +16,9 @@ const NON_RETRYABLE_STREAM_CODES = new Set([
   "invalid_request",
   "invalid_request_error",
   "permission_error",
+  "server_is_overloaded",
   "server_overloaded",
+  "slow_down",
   "usage_not_included",
 ]);
 
@@ -191,6 +193,15 @@ class ResponsesStreamError extends Error {
   }
 }
 
+class ResponsesBodyError extends Error {
+  constructor(error) {
+    super(`OpenAI Responses stream disconnected: ${error.message ?? error}`);
+    this.name = "ResponsesBodyError";
+    this.cause = error;
+    this.retryKind = "stream";
+  }
+}
+
 function retryDelayFromMessage(message) {
   const match = message?.match(
     /try again in\s+(\d+(?:\.\d+)?)\s*(ms|s|seconds?)/i,
@@ -238,7 +249,13 @@ function responseFailure(event) {
 
 export async function readSse(response, onEvent) {
   if (!response.ok) {
-    const detail = await response.text();
+    let detail;
+    try {
+      detail = await response.text();
+    } catch (error) {
+      if (error.name === "AbortError") throw error;
+      throw new ResponsesBodyError(error);
+    }
     if (response.status === 401 || response.status === 403) {
       throw new Error(
         "OpenAI ChatGPT login was rejected. Sign in with Codex again.",
@@ -265,7 +282,17 @@ export async function readSse(response, onEvent) {
     if (event.type === "response.completed") completed = true;
     onEvent(event);
   };
-  for await (const chunk of response.body) {
+  const reader = response.body.getReader();
+  while (true) {
+    let result;
+    try {
+      result = await reader.read();
+    } catch (error) {
+      if (error.name === "AbortError") throw error;
+      throw new ResponsesBodyError(error);
+    }
+    if (result.done) break;
+    const chunk = result.value;
     buffered += decoder.decode(chunk, { stream: true }).replaceAll(
       "\r\n",
       "\n",
@@ -353,7 +380,6 @@ export function responseAccumulator(emit) {
   const toolCalls = [];
   const phases = new Map();
   let usage = null;
-  let emitted = false;
   let refusal = null;
   return {
     accept(event) {
@@ -367,14 +393,12 @@ export function responseAccumulator(emit) {
         }
       }
       if (event.type === "response.output_text.delta") {
-        emitted = true;
         const phase = phases.get(event.item_id);
         emit?.(
           phase === "commentary" ? "commentary_delta" : "model_delta",
           event.delta,
         );
       } else if (event.type === "response.reasoning_summary_text.delta") {
-        emitted = true;
         emit?.("reasoning_delta", event.delta);
       }
       if (event.type === "response.output_item.done" && event.item) {
@@ -405,7 +429,6 @@ export function responseAccumulator(emit) {
         output: output.join(""),
         toolCalls,
         usage,
-        emitted,
         turnComplete: completed.some((item) =>
           item.type === "message" && item.phase !== "commentary"
         ),
@@ -439,14 +462,7 @@ async function responsesRequestOnce(body, { signal, emit }) {
     throw failure;
   }
   const accumulator = responseAccumulator(emit);
-  try {
-    await readSse(response, (event) => accumulator.accept(event));
-  } catch (error) {
-    if (error.retryKind === "stream") {
-      error.replaySafe = !accumulator.result().emitted;
-    }
-    throw error;
-  }
+  await readSse(response, (event) => accumulator.accept(event));
   return accumulator.result();
 }
 
@@ -496,11 +512,11 @@ export async function retryResponsesRequest(
     } catch (error) {
       if (signal.aborted) throw error;
       const kind = error.retryKind;
-      const replaySafe = kind === "request" ||
-        (kind === "stream" && error.replaySafe);
       const retries = kind === "request" ? requestRetries : streamRetries;
       const maximum = kind === "request" ? requestMaxRetries : streamMaxRetries;
-      if (!replaySafe || retries >= maximum) throw error;
+      if ((kind !== "request" && kind !== "stream") || retries >= maximum) {
+        throw error;
+      }
 
       const attempt = retries + 1;
       if (kind === "request") requestRetries = attempt;
