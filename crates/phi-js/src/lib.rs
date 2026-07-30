@@ -1604,6 +1604,10 @@ export default { model: "model", agentProfiles: __PROFILES__, plugins: [plugin] 
                 serde_json::json!([{ "name": "bad", "description": "first\u{2028}second", "model": "model", "reasoning": "low", "serviceTier": "default" }]),
                 "agent profile name and description must be single-line text",
             ),
+            (
+                serde_json::json!([{ "name": "bad", "description": "first\u{0085}second", "model": "model", "reasoning": "low", "serviceTier": "default" }]),
+                "agent profile name and description must be single-line text",
+            ),
         ] {
             std::fs::write(&config, source(profiles)).unwrap();
             let error = host

@@ -203,8 +203,8 @@ async function loadRegistry() {
     if (
       profile.name !== profile.name.trim() ||
       profile.description !== profile.description.trim() ||
-      /[\u0000-\u001f\u007f\u2028\u2029]/u.test(profile.name) ||
-      /[\u0000-\u001f\u007f\u2028\u2029]/u.test(profile.description)
+      /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(profile.name) ||
+      /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(profile.description)
     ) {
       throw new Error("agent profile name and description must be single-line text");
     }
