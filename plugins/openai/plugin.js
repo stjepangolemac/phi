@@ -330,25 +330,38 @@ export async function readSse(response, onEvent) {
     }
   };
   const reader = response.body.getReader();
-  while (true) {
-    let result;
-    try {
-      result = await reader.read();
-    } catch (error) {
-      if (error.name === "AbortError") throw error;
-      throw new ResponsesBodyError(error);
+  let succeeded = false;
+  try {
+    while (true) {
+      let result;
+      try {
+        result = await reader.read();
+      } catch (error) {
+        if (error.name === "AbortError") throw error;
+        throw new ResponsesBodyError(error);
+      }
+      if (result.done) break;
+      accept(decoder.decode(result.value, { stream: true }));
     }
-    if (result.done) break;
-    accept(decoder.decode(result.value, { stream: true }));
+    accept(decoder.decode());
+    if (trailingCr) {
+      trailingCr = false;
+      finishLine();
+    }
+    if (line !== "") frame.push(line);
+    if (frame.length > 0) dispatch(frame);
+    if (!completed) throw new PrematureResponseError();
+    succeeded = true;
+  } finally {
+    if (!succeeded) {
+      try {
+        await reader.cancel();
+      } catch {
+        // Preserve the stream, dispatch, or consumer error that ended reading.
+      }
+    }
+    reader.releaseLock();
   }
-  accept(decoder.decode());
-  if (trailingCr) {
-    trailingCr = false;
-    finishLine();
-  }
-  if (line !== "") frame.push(line);
-  if (frame.length > 0) dispatch(frame);
-  if (!completed) throw new PrematureResponseError();
 }
 
 export function computeTools() {

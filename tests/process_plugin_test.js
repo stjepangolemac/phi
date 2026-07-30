@@ -206,21 +206,21 @@ Deno.test("exec cancellation force-kills and reaps TERM-resistant descendants", 
 
 Deno.test("exec cancellation kills resistant background child after shell exits", async () => {
   const controller = new AbortController();
+  const directory = await Deno.makeTempDir();
+  const ready = `${directory}/ready`;
   let output = "";
   const running = execute(
-    `echo shell=$$; sh -c 'trap "" TERM; echo child=$$; while :; do sleep 1; done' & exit 0`,
+    `echo shell=$$; sh -c 'trap "" TERM; echo child=$$; touch ${ready}; while :; do sleep 1; done' & while [ ! -e ${ready} ]; do sleep 0.01; done; exit 0`,
     undefined,
     {
       cwd: Deno.cwd(),
       signal: controller.signal,
       emit(_channel, text) {
         output += text;
-        if (output.includes("shell=") && output.includes("child=")) {
-          setTimeout(() => controller.abort(), 50);
-        }
       },
     },
   );
+  setTimeout(() => controller.abort(), 100);
   let cancelled = false;
   await Promise.race([
     running.catch(() => cancelled = true),
@@ -234,7 +234,10 @@ Deno.test("exec cancellation kills resistant background child after shell exits"
     .map((match) => Number(match[1]));
   if (pids.length !== 2) throw new Error(`missing process IDs in ${output}`);
   for (let attempt = 0; attempt < 20; attempt += 1) {
-    if (!(await Promise.all(pids.map(isAlive))).some(Boolean)) return;
+    if (!(await Promise.all(pids.map(isAlive))).some(Boolean)) {
+      await Deno.remove(directory, { recursive: true });
+      return;
+    }
     await delay(50);
   }
   throw new Error(`processes survived cancellation: ${pids.join(", ")}`);
@@ -263,6 +266,38 @@ Deno.test("exec reaps fully redirected background descendants before resolving",
     }
     if (performance.now() - started < 250) {
       throw new Error("TERM-resistant process group skipped KILL grace");
+    }
+  } finally {
+    await Deno.remove(directory, { recursive: true });
+  }
+});
+
+Deno.test("exec cleans inherited pipes after leader exit without waiting for descendants", async () => {
+  const directory = await Deno.makeTempDir();
+  const ready = `${directory}/ready`;
+  try {
+    const started = performance.now();
+    const result = await execute(
+      `sh -c 'trap "" TERM; echo stdout-child=$$; echo stderr-child=$$ >&2; touch ${ready}; sleep 5' & while [ ! -e ${ready} ]; do sleep 0.01; done; exit 0`,
+      undefined,
+      executionContext(),
+    );
+    const elapsed = performance.now() - started;
+    if (!result.success || result.exitCode !== 0) {
+      throw new Error(`unexpected exit result: ${JSON.stringify(result)}`);
+    }
+    const stdoutPid = Number(result.stdout.match(/stdout-child=(\d+)/)?.[1]);
+    const stderrPid = Number(result.stderr.match(/stderr-child=(\d+)/)?.[1]);
+    if (!Number.isSafeInteger(stdoutPid) || stdoutPid !== stderrPid) {
+      throw new Error(
+        `inherited output was not retained: ${JSON.stringify(result)}`,
+      );
+    }
+    if (await isAlive(stdoutPid)) {
+      throw new Error(`background descendant survived exec: ${stdoutPid}`);
+    }
+    if (elapsed < 250 || elapsed >= 2000) {
+      throw new Error(`exec cleanup took ${elapsed}ms`);
     }
   } finally {
     await Deno.remove(directory, { recursive: true });

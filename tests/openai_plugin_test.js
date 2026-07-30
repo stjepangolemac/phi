@@ -75,6 +75,24 @@ function chunkedResponse(bytes, boundaries) {
   );
 }
 
+function observedResponse(text, close = false) {
+  let cancelled = false;
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(text));
+      if (close) controller.close();
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  return {
+    response: new Response(body),
+    body,
+    wasCancelled: () => cancelled,
+  };
+}
+
 async function expectError(promise, expected) {
   try {
     await promise;
@@ -102,6 +120,79 @@ Deno.test("readSse accepts a completed response", async () => {
   );
   if (events.length !== 2) {
     throw new Error(`expected 2 events, got ${events.length}`);
+  }
+});
+
+Deno.test("readSse releases completed streams without cancelling", async () => {
+  const observed = observedResponse(
+    `data: ${JSON.stringify({ type: "response.completed", response: {} })}\n\n`,
+    true,
+  );
+  await readSse(observed.response, () => {});
+  if (observed.wasCancelled() || observed.body.locked) {
+    throw new Error("completed stream was cancelled or left locked");
+  }
+});
+
+Deno.test("readSse cancels and unlocks streams after dispatch failures", async () => {
+  const cases = [
+    {
+      name: "response.failed",
+      text: `data: ${
+        JSON.stringify({
+          type: "response.failed",
+          response: { error: { code: "upstream_failure", message: "failed" } },
+        })
+      }\n\n`,
+      expected: "failed",
+    },
+    {
+      name: "error",
+      text: `data: ${
+        JSON.stringify({
+          type: "error",
+          code: "service_unavailable_error",
+          message: "errored",
+        })
+      }\n\n`,
+      expected: "errored",
+    },
+    {
+      name: "malformed frame",
+      text: "data: {bad-json}\n\n",
+      expected: "stream disconnected",
+    },
+  ];
+  for (const testCase of cases) {
+    const observed = observedResponse(testCase.text);
+    await expectError(
+      readSse(observed.response, () => {}),
+      testCase.expected,
+    );
+    if (!observed.wasCancelled() || observed.body.locked) {
+      throw new Error(`${testCase.name} stream was not cancelled and unlocked`);
+    }
+  }
+});
+
+Deno.test("readSse cancels and unlocks streams after consumer failure", async () => {
+  const observed = observedResponse(
+    `data: ${JSON.stringify({ type: "response.created", response: {} })}\n\n`,
+  );
+  const consumerError = new Error("consumer failed");
+  let failure;
+  try {
+    await readSse(observed.response, () => {
+      throw consumerError;
+    });
+  } catch (error) {
+    failure = error;
+  }
+  if (failure !== consumerError) {
+    throw new Error(`consumer error was masked: ${failure}`);
+  }
+  if (!observed.wasCancelled() || observed.body.locked) {
+    throw new Error("consumer failure stream was not cancelled and unlocked");
   }
 });
 

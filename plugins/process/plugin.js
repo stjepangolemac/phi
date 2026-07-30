@@ -157,6 +157,15 @@ export async function execute(command, stdin, context) {
     }
   })();
   const status = child.status;
+  let cleanup;
+  const cleanUpGroup = (signalLeader) =>
+    cleanup ??= terminateGroup(child, groupReady, signalLeader);
+  const leaderStatus = status.then((value) => {
+    // The supervisor has reaped the original command leader. Start cleaning
+    // its owned group now: descendants may still hold the output pipes open.
+    void cleanUpGroup(false);
+    return value;
+  });
   const completion = Promise.allSettled([
     status,
     input,
@@ -166,22 +175,27 @@ export async function execute(command, stdin, context) {
   let settled;
   try {
     const wasAborted = await Promise.race([
-      completion.then(() => false),
+      leaderStatus.then(() => false),
       aborted.then(() => true),
     ]);
     if (wasAborted || context.signal.aborted) {
-      await terminateGroup(child, groupReady, true);
+      await cleanUpGroup(true);
       // Group SIGKILL closes inherited pipes; completion reaps the supervisor
       // and settles every stream and stdin operation.
       await completion;
       context.signal.throwIfAborted();
     }
-    settled = await completion;
-    // A successful shell may leave fully redirected descendants behind after
-    // its leader exits. Always clean the owned job-control group before the
-    // capability becomes terminal; an empty group returns without a grace
-    // delay, and the leader's original status remains authoritative.
-    await terminateGroup(child, groupReady, false);
+    const terminal = Promise.all([cleanUpGroup(false), completion]);
+    const abortedWhileCleaning = await Promise.race([
+      terminal.then(() => false),
+      aborted.then(() => true),
+    ]);
+    if (abortedWhileCleaning || context.signal.aborted) {
+      await cleanUpGroup(true);
+      await terminal;
+      context.signal.throwIfAborted();
+    }
+    [, settled] = await terminal;
     const failure = settled.find((entry) => entry.status === "rejected");
     if (failure) throw failure.reason;
     context.signal.throwIfAborted();
