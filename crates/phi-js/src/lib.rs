@@ -215,6 +215,7 @@ impl PluginHost {
                 registry.protocol_version
             );
         }
+        validate_registry_capabilities(&registry.capabilities)?;
         // The host is not shared yet, so initialize a finalized value without unsafe mutation.
         Ok(Arc::new(Self {
             stdin: Arc::clone(&host.stdin),
@@ -636,9 +637,27 @@ fn execution_snapshot() -> &'static [u8] {
     })
 }
 
+fn validate_registry_capabilities(capabilities: &[CapabilitySpec]) -> Result<()> {
+    for capability in capabilities {
+        validate_reserved_namespace(&capability.name)?;
+    }
+    Ok(())
+}
+
+fn validate_reserved_namespace(name: &str) -> Result<()> {
+    let Some((namespace, _)) = name.split_once('.') else {
+        bail!("capability name must be namespaced: {name}");
+    };
+    if namespace == "exec" || (namespace == "process" && name != "process.exec") {
+        bail!("reserved capability namespace: {namespace}");
+    }
+    Ok(())
+}
+
 fn bootstrap_source(capabilities: &[CapabilitySpec]) -> Result<String> {
     let mut namespaces: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
     for capability in capabilities {
+        validate_reserved_namespace(&capability.name)?;
         if matches!(capability.name.as_str(), "agent.run" | "process.exec") {
             continue;
         }
@@ -693,6 +712,16 @@ fn bootstrap_source(capabilities: &[CapabilitySpec]) -> Result<String> {
 mod tests {
     use super::*;
 
+    fn capability(name: &str) -> CapabilitySpec {
+        CapabilitySpec {
+            name: name.into(),
+            signature: format!("{name}()"),
+            description: "test".into(),
+            returns: "test".into(),
+            errors: "test".into(),
+        }
+    }
+
     async fn host(cwd: &Path) -> (tempfile::TempDir, Arc<PluginHost>) {
         let state = tempfile::tempdir().unwrap();
         let import_map = state.path().join("import_map.json");
@@ -709,6 +738,61 @@ mod tests {
         .await
         .unwrap();
         (state, host)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn host_rejects_exec_and_process_capability_namespaces() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for (plugin, name) in [
+            ("custom", "exec.foo"),
+            ("custom", "process.foo"),
+            ("custom", "process.exec"),
+        ] {
+            let cwd = tempfile::tempdir().unwrap();
+            let state = tempfile::tempdir().unwrap();
+            let import_map = state.path().join("import_map.json");
+            std::fs::write(&import_map, r#"{"imports":{}}"#).unwrap();
+            let config = state.path().join("config.js");
+            std::fs::write(
+                &config,
+                format!(
+                    r#"export default {{plugins:[{{name:{plugin},capabilities:[{{name:{name},signature:"test()",description:"test",returns:"test",errors:"test",run(){{}}}}]}}]}};"#,
+                    plugin = serde_json::to_string(plugin).unwrap(),
+                    name = serde_json::to_string(name).unwrap(),
+                ),
+            )
+            .unwrap();
+            let error = PluginHost::start(
+                &root.join("js/host.js"),
+                &config,
+                cwd.path(),
+                state.path(),
+                &import_map,
+                &state.path().join("deno.lock"),
+            )
+            .await
+            .err()
+            .expect("reserved namespace should be rejected");
+            assert!(
+                format!("{error:#}").contains("invalid capability registration"),
+                "unexpected error for {name}: {error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn bootstrap_rejects_exec_and_non_internal_process_namespaces() {
+        for name in ["exec.foo", "process.foo"] {
+            let error = bootstrap_source(&[capability(name)]).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "reserved capability namespace: {}",
+                    name.split_once('.').unwrap().0
+                )
+            );
+        }
+        assert!(bootstrap_source(&[capability("process.exec")]).is_ok());
     }
 
     #[tokio::test(flavor = "current_thread")]

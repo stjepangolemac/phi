@@ -30,10 +30,12 @@ const reservedNamespaces = new Set([
   "WebAssembly",
   "console",
   "eval",
+  "exec",
   "fetch",
   "globalThis",
   "agent",
   "phi",
+  "process",
 ]);
 let registry;
 
@@ -117,7 +119,8 @@ async function loadRegistry() {
       const [namespace] = capability.name.split(".");
       if (
         !/^[A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*$/.test(capability.name) ||
-        reservedNamespaces.has(namespace) ||
+        (reservedNamespaces.has(namespace) &&
+          !(plugin.name === "process" && capability.name === "process.exec")) ||
         typeof capability.run !== "function"
       ) {
         throw new Error(
