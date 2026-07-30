@@ -416,6 +416,7 @@ async fn plugin_host(options: &RunOptions) -> Result<(Arc<PluginHost>, Registry)
             host.request("reload", json!({}), &CancellationToken::new())
                 .await?,
         )?;
+        phi_js::validate_registry(&registry)?;
         return Ok((host, registry));
     }
     let restarts = slot.as_ref().map_or(0, |existing| existing.restarts + 1);
@@ -1313,11 +1314,15 @@ fn spawn_compute(
         )]);
         let execution_host = Arc::clone(&host);
         let execution_capabilities = registry.capabilities.clone();
+        let direct_exec = registry.exposures.direct_exec;
         let execution_cancellation = job.cancellation.clone();
         let mut execution = spawn_isolated_worker(move |runtime| {
             runtime.block_on(phi_js::execute_with_dispatcher(
                 execution_host,
-                &execution_capabilities,
+                phi_js::ExecutionCapabilities {
+                    specs: &execution_capabilities,
+                    direct_exec,
+                },
                 core_values,
                 &code,
                 &execution_cancellation,
@@ -2320,6 +2325,7 @@ fn resolve_session(options: &RunOptions) -> Result<(phi_core::session::Session, 
         default_reasoning: "low".into(),
         default_service_tier: "default".into(),
         instructions: Vec::new(),
+        exposures: phi_js::RegistryExposures { direct_exec: false },
         capabilities: Vec::new(),
         models: Vec::new(),
     };
@@ -2851,8 +2857,20 @@ export default {
         )
         .unwrap();
         let import_map = state.path().join("import_map.json");
-        std::fs::write(&import_map, r#"{"imports":{}}"#).unwrap();
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        std::fs::write(
+            &import_map,
+            serde_json::to_vec(&json!({
+                "imports": {
+                    "phi:process": format!(
+                        "file://{}",
+                        root.join("plugins/process/plugin.js").display()
+                    )
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         let host = PluginHost::start(
             &root.join("js/host.js"),
             &config,
@@ -3024,6 +3042,7 @@ export default {
     async fn javascript_worker_polls_async_ops_on_the_isolate_thread() {
         let cwd = tempfile::tempdir().unwrap();
         let (_state, host, registry) = child_test_host(cwd.path()).await;
+        let direct_exec = registry.exposures.direct_exec;
         let mut capabilities = registry.capabilities;
         capabilities.push(phi_js::CapabilitySpec {
             name: "agent.run".into(),
@@ -3041,7 +3060,10 @@ export default {
             let cancellation = CancellationToken::new();
             let result = runtime.block_on(phi_js::execute_with_dispatcher(
                 host,
-                &capabilities,
+                phi_js::ExecutionCapabilities {
+                    specs: &capabilities,
+                    direct_exec,
+                },
                 HashMap::new(),
                 r#"return await agent("report the operation-driver thread");"#,
                 &cancellation,
@@ -3171,6 +3193,7 @@ export default {
             default_reasoning: "low".into(),
             default_service_tier: "default".into(),
             instructions: vec!["Use the test instructions.".into()],
+            exposures: phi_js::RegistryExposures { direct_exec: false },
             capabilities: vec![phi_js::CapabilitySpec {
                 name: "example.lookup".into(),
                 signature: "example.lookup({ id })".into(),
@@ -3891,6 +3914,7 @@ export default {
             default_reasoning: "low".into(),
             default_service_tier: "default".into(),
             instructions: Vec::new(),
+            exposures: phi_js::RegistryExposures { direct_exec: false },
             capabilities: Vec::new(),
             models: vec![phi_js::ModelSpec {
                 id: "selected".into(),

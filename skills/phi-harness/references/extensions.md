@@ -15,7 +15,7 @@ Phi plugins are ordinary trusted JavaScript modules. A module default-exports a 
 }
 ```
 
-All five metadata strings and `run` are required. Names must be unique and namespaced. Phi exposes every active capability as a frozen isolate global and includes the metadata in token-efficient model instructions.
+All five metadata strings and `run` are required. Names must be unique and namespaced. The `exec`, `process`, `agent`, and `phi` namespaces are reserved and cannot be registered by plugins. Phi exposes every active capability as a frozen isolate global and includes the metadata in token-efficient model instructions.
 
 The handler context contains `signal`, `emit`, `cwd`, `phiHome`, `config`, and `models`. The `AbortSignal` is cancelled with its originating computation. Capabilities may publish explicit visible text with `emit("stdout", text)` or `emit("stderr", text)`; Phi retains a rolling 64 KiB total per invocation across both channels. Relative paths should resolve from `cwd`; absolute paths may use normal user access.
 
@@ -68,4 +68,4 @@ cancel   {type:"cancel", version, id}
 
 Methods are `initialize`, `reload`, `provider.generate`, and `capability.call`. IDs allow concurrent operations. Stdout is protocol-only; plugin console output is redirected to stderr.
 
-The model-facing `compute` input is `{code: string, detachAfterMs?: non-negative integer}`. Code is always JavaScript parsed as an async function body, never shell syntax. Omission waits to completion, zero detaches immediately, and a positive value waits up to that threshold. JavaScript calls the direct frozen `exec({ command, stdin?, label? })` global for shell work; there is no `process` global. `compute_poll` checks immediately by default, rejects `waitMs` above 30 seconds, returns at most 64 recent invocation records with omission/count metadata, and can select a lossy UTF-8-safe byte tail for one capability invocation. `compute_cancel` propagates cancellation and returns terminal status. Jobs are in-memory and session-scoped, including independent child-agent job maps.
+The model-facing `compute` input is `{code: string, detachAfterMs?: non-negative integer}`. Code is always JavaScript parsed as an async function body, never shell syntax. Omission waits to completion, zero detaches immediately, and a positive value waits up to that threshold. The bundled process module is the sole exception to the reserved namespaces: its internal `process.exec` capability is exposed only as the direct frozen `exec({ command, stdin?, label? })` global. There is no `process` global. `compute_poll` checks immediately by default, rejects `waitMs` above 30 seconds, returns at most 64 recent invocation records with omission/count metadata, and can select a lossy UTF-8-safe byte tail for one capability invocation. `compute_cancel` propagates cancellation and returns terminal status. Jobs are in-memory and session-scoped, including independent child-agent job maps.

@@ -1,3 +1,5 @@
+import { isBundledProcessPlugin } from "phi:process";
+
 const PROTOCOL_VERSION = 1;
 const MAX_PLUGIN_INSTRUCTIONS_BYTES = 32 * 1024;
 const MAX_TOTAL_INSTRUCTIONS_BYTES = 64 * 1024;
@@ -93,7 +95,9 @@ async function loadRegistry() {
   const models = new Map();
   const instructions = [];
   let instructionBytes = 0;
+  let directExec = false;
   for (const plugin of plugins) {
+    const bundledProcessPlugin = isBundledProcessPlugin(plugin);
     if (plugin.instructions !== undefined) {
       assertString(plugin.instructions, `${plugin.name} instructions`);
       const bytes = encoder.encode(plugin.instructions).byteLength;
@@ -120,7 +124,7 @@ async function loadRegistry() {
       if (
         !/^[A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*$/.test(capability.name) ||
         (reservedNamespaces.has(namespace) &&
-          !(plugin.name === "process" && capability.name === "process.exec")) ||
+          !(bundledProcessPlugin && capability.name === "process.exec")) ||
         typeof capability.run !== "function"
       ) {
         throw new Error(
@@ -131,6 +135,7 @@ async function loadRegistry() {
         throw new Error(`duplicate capability: ${capability.name}`);
       }
       capabilities.set(capability.name, capability);
+      if (capability.name === "process.exec") directExec = true;
     }
     for (const provider of plugin.providers ?? []) {
       assertString(provider.name, `${plugin.name} provider name`);
@@ -165,6 +170,7 @@ async function loadRegistry() {
       defaultReasoning: config.reasoning ?? selected.defaultReasoning,
       defaultServiceTier: config.serviceTier ?? selected.defaultServiceTier,
       instructions,
+      exposures: { directExec },
       capabilities: [...capabilities.values()].map(({ run: _, ...metadata }) =>
         metadata
       ),

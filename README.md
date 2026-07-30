@@ -125,7 +125,7 @@ export default function example() {
 }
 ```
 
-Capability names must be unique and have exactly one namespace separator, such as `files.read`. Phi exposes all configured capabilities as collision-checked frozen globals and generates compact model instructions containing every signature, purpose, return shape, and material error.
+Capability names must be unique and have exactly one namespace separator, such as `files.read`. The `exec`, `process`, `agent`, and `phi` namespaces are reserved for core and bundled direct-exec behavior. Phi exposes all configured capabilities as collision-checked frozen globals and generates compact model instructions containing every signature, purpose, return shape, and material error.
 
 Plugins are fully trusted. The shared Deno host runs with `-A`, so plugins may read and write any user-accessible path, access the network and environment, and start processes. Phi does not proxy plugin network traffic, manage plugin secrets, or sandbox plugins. Plugins may document their own credential files under `$PHI_HOME`.
 

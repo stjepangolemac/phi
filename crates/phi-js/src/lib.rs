@@ -65,8 +65,21 @@ pub struct Registry {
     pub default_service_tier: String,
     #[serde(default)]
     pub instructions: Vec<String>,
+    pub exposures: RegistryExposures,
     pub capabilities: Vec<CapabilitySpec>,
     pub models: Vec<ModelSpec>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegistryExposures {
+    pub direct_exec: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ExecutionCapabilities<'a> {
+    pub specs: &'a [CapabilitySpec],
+    pub direct_exec: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -191,6 +204,7 @@ impl PluginHost {
                 default_reasoning: String::new(),
                 default_service_tier: String::new(),
                 instructions: Vec::new(),
+                exposures: RegistryExposures { direct_exec: false },
                 capabilities: Vec::new(),
                 models: Vec::new(),
             },
@@ -215,7 +229,7 @@ impl PluginHost {
                 registry.protocol_version
             );
         }
-        validate_registry_capabilities(&registry.capabilities)?;
+        validate_registry(&registry)?;
         // The host is not shared yet, so initialize a finalized value without unsafe mutation.
         Ok(Arc::new(Self {
             stdin: Arc::clone(&host.stdin),
@@ -536,9 +550,13 @@ pub async fn execute_with_events(
     cancellation: &CancellationToken,
     events: Option<mpsc::UnboundedSender<ExecutionEvent>>,
 ) -> Result<Value> {
+    let direct_exec = host.registry().exposures.direct_exec;
     execute_with_dispatcher(
         host,
-        capabilities,
+        ExecutionCapabilities {
+            specs: capabilities,
+            direct_exec,
+        },
         core_values,
         code,
         cancellation,
@@ -550,7 +568,7 @@ pub async fn execute_with_events(
 
 pub async fn execute_with_dispatcher(
     host: Arc<PluginHost>,
-    capabilities: &[CapabilitySpec],
+    capabilities: ExecutionCapabilities<'_>,
     core_values: HashMap<String, Value>,
     code: &str,
     cancellation: &CancellationToken,
@@ -570,7 +588,7 @@ pub async fn execute_with_dispatcher(
         startup_snapshot: Some(execution_snapshot()),
         ..Default::default()
     });
-    let bootstrap = bootstrap_source(capabilities)?;
+    let bootstrap = bootstrap_source(capabilities.specs, capabilities.direct_exec)?;
     runtime.execute_script("<phi:bootstrap>", bootstrap)?;
     let done = Arc::new(AtomicBool::new(false));
     let cancellation_watch = cancellation.clone();
@@ -637,27 +655,44 @@ fn execution_snapshot() -> &'static [u8] {
     })
 }
 
-fn validate_registry_capabilities(capabilities: &[CapabilitySpec]) -> Result<()> {
-    for capability in capabilities {
-        validate_reserved_namespace(&capability.name)?;
+pub fn validate_registry(registry: &Registry) -> Result<()> {
+    let mut process_exec = 0;
+    for capability in &registry.capabilities {
+        let Some((namespace, _)) = capability.name.split_once('.') else {
+            bail!("capability name must be namespaced: {}", capability.name);
+        };
+        match namespace {
+            "exec" | "agent" | "phi" => bail!("reserved capability namespace: {namespace}"),
+            "process" if capability.name == "process.exec" => process_exec += 1,
+            "process" => bail!("reserved capability namespace: {namespace}"),
+            _ => {}
+        }
+    }
+    if registry.exposures.direct_exec != (process_exec == 1) {
+        bail!("invalid direct exec exposure metadata");
     }
     Ok(())
 }
 
-fn validate_reserved_namespace(name: &str) -> Result<()> {
+fn validate_bootstrap_namespace(name: &str, direct_exec: bool) -> Result<()> {
     let Some((namespace, _)) = name.split_once('.') else {
         bail!("capability name must be namespaced: {name}");
     };
-    if namespace == "exec" || (namespace == "process" && name != "process.exec") {
+    let allowed_core = matches!(name, "agent.run" | "phi.session");
+    let allowed_process = direct_exec && name == "process.exec";
+    if matches!(namespace, "exec" | "process" | "agent" | "phi")
+        && !allowed_core
+        && !allowed_process
+    {
         bail!("reserved capability namespace: {namespace}");
     }
     Ok(())
 }
 
-fn bootstrap_source(capabilities: &[CapabilitySpec]) -> Result<String> {
+fn bootstrap_source(capabilities: &[CapabilitySpec], direct_exec: bool) -> Result<String> {
     let mut namespaces: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
     for capability in capabilities {
-        validate_reserved_namespace(&capability.name)?;
+        validate_bootstrap_namespace(&capability.name, direct_exec)?;
         if matches!(capability.name.as_str(), "agent.run" | "process.exec") {
             continue;
         }
@@ -722,11 +757,26 @@ mod tests {
         }
     }
 
+    fn write_process_import_map(path: &Path, root: &Path) {
+        let process = format!(
+            "file://{}",
+            root.join("plugins/process/plugin.js").display()
+        );
+        std::fs::write(
+            path,
+            serde_json::to_vec(&serde_json::json!({
+                "imports": { "phi:process": process }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
     async fn host(cwd: &Path) -> (tempfile::TempDir, Arc<PluginHost>) {
         let state = tempfile::tempdir().unwrap();
         let import_map = state.path().join("import_map.json");
-        std::fs::write(&import_map, r#"{"imports":{}}"#).unwrap();
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        write_process_import_map(&import_map, &root);
         let host = PluginHost::start(
             &root.join("js/host.js"),
             &root.join("config.js"),
@@ -747,11 +797,12 @@ mod tests {
             ("custom", "exec.foo"),
             ("custom", "process.foo"),
             ("custom", "process.exec"),
+            ("process", "process.exec"),
         ] {
             let cwd = tempfile::tempdir().unwrap();
             let state = tempfile::tempdir().unwrap();
             let import_map = state.path().join("import_map.json");
-            std::fs::write(&import_map, r#"{"imports":{}}"#).unwrap();
+            write_process_import_map(&import_map, &root);
             let config = state.path().join("config.js");
             std::fs::write(
                 &config,
@@ -783,7 +834,7 @@ mod tests {
     #[test]
     fn bootstrap_rejects_exec_and_non_internal_process_namespaces() {
         for name in ["exec.foo", "process.foo"] {
-            let error = bootstrap_source(&[capability(name)]).unwrap_err();
+            let error = bootstrap_source(&[capability(name)], false).unwrap_err();
             assert_eq!(
                 error.to_string(),
                 format!(
@@ -792,7 +843,34 @@ mod tests {
                 )
             );
         }
-        assert!(bootstrap_source(&[capability("process.exec")]).is_ok());
+        assert!(bootstrap_source(&[capability("process.exec")], false).is_err());
+        assert!(bootstrap_source(&[capability("process.exec")], true).is_ok());
+    }
+
+    #[test]
+    fn registry_requires_consistent_direct_exec_exposure_metadata() {
+        let mut registry = Registry {
+            protocol_version: PROTOCOL_VERSION,
+            default_model: "test".into(),
+            default_reasoning: "low".into(),
+            default_service_tier: "default".into(),
+            instructions: Vec::new(),
+            exposures: RegistryExposures { direct_exec: true },
+            capabilities: Vec::new(),
+            models: Vec::new(),
+        };
+        assert_eq!(
+            validate_registry(&registry).unwrap_err().to_string(),
+            "invalid direct exec exposure metadata"
+        );
+        registry.exposures.direct_exec = false;
+        registry.capabilities.push(capability("process.exec"));
+        assert_eq!(
+            validate_registry(&registry).unwrap_err().to_string(),
+            "invalid direct exec exposure metadata"
+        );
+        registry.exposures.direct_exec = true;
+        assert!(validate_registry(&registry).is_ok());
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -987,7 +1065,10 @@ return results.map(result => result.status);
         });
         let value = execute_with_dispatcher(
             host,
-            &[capability],
+            ExecutionCapabilities {
+                specs: &[capability],
+                direct_exec: false,
+            },
             HashMap::new(),
             r#"return await agent("inspect", {label: "trace", output: {type: "string"}});"#,
             &CancellationToken::new(),
@@ -1169,7 +1250,7 @@ return results.map(result => result.status);
         let state = tempfile::tempdir().unwrap();
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let import_map = state.path().join("import_map.json");
-        std::fs::write(&import_map, r#"{"imports":{}}"#).unwrap();
+        write_process_import_map(&import_map, &root);
         let config = state.path().join("config.js");
         let openai = serde_json::to_string(&format!(
             "file://{}",
@@ -1241,7 +1322,7 @@ return results.map(result => result.status);
         std::fs::create_dir(cwd.path().join(".git")).unwrap();
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let import_map = state.path().join("import_map.json");
-        std::fs::write(&import_map, r#"{"imports":{}}"#).unwrap();
+        write_process_import_map(&import_map, &root);
         let openai = serde_json::to_string(&format!(
             "file://{}",
             root.join("plugins/openai/plugin.js").display()

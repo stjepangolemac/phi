@@ -21,6 +21,15 @@ async function drain(stream, field, result, emit) {
   }
 }
 
+const bundledProcessPlugins = new WeakSet();
+const weakSetAdd = WeakSet.prototype.add;
+const weakSetHas = WeakSet.prototype.has;
+const reflectApply = Reflect.apply;
+
+export function isBundledProcessPlugin(plugin) {
+  return reflectApply(weakSetHas, bundledProcessPlugins, [plugin]);
+}
+
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function signal(pid, name) {
@@ -146,7 +155,7 @@ export async function execute(command, stdin, context) {
 }
 
 export default function processPlugin() {
-  return {
+  const plugin = {
     name: "process",
     capabilities: [{
       // Namespaced only in the internal registry; bootstrap exposes exec().
@@ -168,4 +177,6 @@ export default function processPlugin() {
       },
     }],
   };
+  reflectApply(weakSetAdd, bundledProcessPlugins, [plugin]);
+  return plugin;
 }

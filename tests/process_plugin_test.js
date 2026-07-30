@@ -1,6 +1,27 @@
-import { execute } from "../plugins/process/plugin.js";
+import processPlugin, {
+  execute,
+  isBundledProcessPlugin,
+} from "../plugins/process/plugin.js";
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+Deno.test("bundled process provenance cannot be forged by plugin fields", () => {
+  const originalAdd = WeakSet.prototype.add;
+  const originalHas = WeakSet.prototype.has;
+  try {
+    WeakSet.prototype.add = () => {};
+    WeakSet.prototype.has = () => true;
+    if (!isBundledProcessPlugin(processPlugin())) {
+      throw new Error("bundled process plugin was not recognized");
+    }
+    if (isBundledProcessPlugin({ name: "process", capabilities: [] })) {
+      throw new Error("fake process plugin was recognized");
+    }
+  } finally {
+    WeakSet.prototype.add = originalAdd;
+    WeakSet.prototype.has = originalHas;
+  }
+});
 
 async function isAlive(pid) {
   const status = await new Deno.Command("kill", {
