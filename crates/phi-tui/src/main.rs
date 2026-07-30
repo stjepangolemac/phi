@@ -122,6 +122,7 @@ struct App {
     tool_blocks: HashMap<String, usize>,
     action_groups: HashMap<String, ActionGroup>,
     compute_jobs: HashSet<String>,
+    compute_executions: HashMap<String, String>,
     final_response_rendered: bool,
     command_filter: Option<String>,
     command_selected: usize,
@@ -247,6 +248,7 @@ impl App {
             tool_blocks: HashMap::new(),
             action_groups: HashMap::new(),
             compute_jobs: HashSet::new(),
+            compute_executions: HashMap::new(),
             final_response_rendered: false,
             command_filter: None,
             command_selected: 0,
@@ -531,6 +533,7 @@ impl App {
         self.tool_blocks.clear();
         self.action_groups.clear();
         self.compute_jobs.clear();
+        self.compute_executions.clear();
         self.final_response_rendered = false;
         self.command_filter = None;
         self.command_selected = 0;
@@ -863,7 +866,17 @@ impl App {
                     .remove(&call_id)
                     .filter(|(started_name, _)| started_name == &name)
                     .map_or(Duration::ZERO, |(_, started)| started.elapsed());
-                let block = self.tool_blocks.remove(&call_id);
+                let detached = name == "compute"
+                    && result["status"] == "running"
+                    && self
+                        .compute_executions
+                        .values()
+                        .any(|value| value == &call_id);
+                let block = if detached {
+                    self.tool_blocks.get(&call_id).copied()
+                } else {
+                    self.tool_blocks.remove(&call_id)
+                };
                 if let Some(index) = block
                     && let Some((_, content)) = self.transcript.get_mut(index)
                 {
@@ -871,7 +884,11 @@ impl App {
                         let failure = result["error"]
                             .as_str()
                             .or_else(|| result["error"]["message"].as_str());
-                        if let Some(group) = self.action_groups.remove(&call_id) {
+                        if detached {
+                            if let Some(group) = self.action_groups.get(&call_id) {
+                                *content = action_group_content(group, false, None);
+                            }
+                        } else if let Some(group) = self.action_groups.remove(&call_id) {
                             *content = action_group_content(&group, true, failure);
                         } else {
                             *content = if let Some(error) = failure {
@@ -925,12 +942,21 @@ impl App {
                     self.refresh_action_group(&execution_id, false, None);
                 }
             }
-            RuntimeEvent::ComputeDetached { job_id } => {
-                self.compute_jobs.insert(job_id);
+            RuntimeEvent::ComputeDetached {
+                job_id,
+                execution_id,
+            } => {
+                self.compute_jobs.insert(job_id.clone());
+                self.compute_executions.insert(job_id, execution_id);
                 self.status = "waiting for compute jobs".into();
             }
             RuntimeEvent::ComputeCompleted { job_id } => {
                 self.compute_jobs.remove(&job_id);
+                if let Some(execution_id) = self.compute_executions.remove(&job_id) {
+                    self.refresh_action_group(&execution_id, true, None);
+                    self.action_groups.remove(&execution_id);
+                    self.tool_blocks.remove(&execution_id);
+                }
                 self.status = "processing compute completion".into();
             }
             RuntimeEvent::Finished { content } => {
@@ -959,8 +985,15 @@ impl App {
                 }
                 self.compaction_started = None;
                 self.tool_started.clear();
-                self.tool_blocks.clear();
-                self.action_groups.clear();
+                let detached = self
+                    .compute_executions
+                    .values()
+                    .cloned()
+                    .collect::<HashSet<_>>();
+                self.tool_blocks
+                    .retain(|execution_id, _| detached.contains(execution_id));
+                self.action_groups
+                    .retain(|execution_id, _| detached.contains(execution_id));
                 self.final_response_rendered = false;
                 self.status = if self.compute_jobs.is_empty() {
                     "ready".into()
@@ -1018,6 +1051,8 @@ impl App {
                 self.tool_started.clear();
                 self.tool_blocks.clear();
                 self.action_groups.clear();
+                self.compute_jobs.clear();
+                self.compute_executions.clear();
                 self.final_response_rendered = false;
                 self.status = "ready".into();
                 if restarting {
@@ -3475,6 +3510,7 @@ mod tests {
         let mut app = app();
         app.on_runtime(RuntimeEvent::ComputeDetached {
             job_id: "compute-12345678".into(),
+            execution_id: "compute-call".into(),
         });
         app.on_runtime(RuntimeEvent::Finished {
             content: "started it".into(),
@@ -3500,6 +3536,62 @@ mod tests {
         });
         assert_eq!(app.status, "ready");
         assert!(app.turn_started.is_none());
+    }
+
+    #[test]
+    fn detached_compute_keeps_late_actions_live_until_terminal_completion() {
+        let mut app = app();
+        app.on_runtime(RuntimeEvent::ToolStarted {
+            call_id: "compute-1".into(),
+            name: "compute".into(),
+            arguments: serde_json::json!({ "code": "await delayed()" }),
+        });
+        app.on_runtime(RuntimeEvent::ComputeDetached {
+            job_id: "job-1".into(),
+            execution_id: "compute-1".into(),
+        });
+        app.on_runtime(RuntimeEvent::ToolCompleted {
+            call_id: "compute-1".into(),
+            name: "compute".into(),
+            result: serde_json::json!({ "jobId": "job-1", "status": "running" }),
+        });
+        app.on_runtime(RuntimeEvent::Finished {
+            content: "The computation is detached.".into(),
+        });
+
+        assert!(app.action_groups.contains_key("compute-1"));
+        assert!(app.tool_blocks.contains_key("compute-1"));
+        assert_eq!(app.compute_executions["job-1"], "compute-1");
+
+        app.on_runtime(RuntimeEvent::CapabilityStarted {
+            execution_id: "compute-1".into(),
+            call_id: "cap-late".into(),
+            name: "process.exec".into(),
+            label: "process.exec delayed".into(),
+        });
+        assert!(app.transcript[0].1.contains("◌ process.exec delayed"));
+        app.on_runtime(RuntimeEvent::CapabilityCompleted {
+            execution_id: "compute-1".into(),
+            call_id: "cap-late".into(),
+            name: "process.exec".into(),
+            duration_ms: 12,
+            error: None,
+        });
+        assert!(
+            app.transcript[0]
+                .1
+                .contains("✓ process.exec delayed · 12ms")
+        );
+        assert!(app.transcript[0].1.starts_with("Working · "));
+
+        app.on_runtime(RuntimeEvent::ComputeCompleted {
+            job_id: "job-1".into(),
+        });
+        assert!(app.transcript[0].1.starts_with("Completed 1 action · "));
+        assert!(app.action_groups.is_empty());
+        assert!(app.tool_blocks.is_empty());
+        assert!(app.compute_jobs.is_empty());
+        assert!(app.compute_executions.is_empty());
     }
 
     #[test]

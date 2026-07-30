@@ -40,4 +40,4 @@ Every new turn, including a resumed session, reloads the current configuration. 
 
 Skill discovery follows that same lifecycle. Later turns and resumed sessions can observe skill additions, edits, removals, and configuration changes; Phi does not store immutable skill-catalog snapshots in sessions.
 
-There are no initial source, CPU, wall-time, memory, stack, output, call-count, or concurrency limits. This is intentional and must remain clearly documented if configuration grows limit settings later.
+Compute results, poll envelopes, and retained capability output are each limited to 64 KiB. There are no source, CPU, wall-time, memory, stack, call-count, or concurrency limits.

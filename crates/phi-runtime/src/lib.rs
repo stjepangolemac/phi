@@ -171,6 +171,7 @@ pub enum RuntimeEvent {
     },
     ComputeDetached {
         job_id: String,
+        execution_id: String,
     },
     ComputeCompleted {
         job_id: String,
@@ -990,6 +991,7 @@ async fn run(
                     events,
                     RuntimeEvent::ComputeDetached {
                         job_id: job_id.to_owned(),
+                        execution_id: call.call_id.clone(),
                     },
                 )?;
             }
@@ -1598,37 +1600,61 @@ async fn job_snapshot(job: &ComputeJob, output: Option<(String, u64, usize)>) ->
         let Some(capability) = state.capabilities.iter().find(|value| value.id == id) else {
             return compute_error("capability_not_found", "unknown capability invocation");
         };
-        let base_bytes =
-            serde_json::to_vec(&snapshot).map_or(MAX_COMPUTE_OUTPUT_BYTES, |value| value.len());
-        let selection_limit =
-            MAX_COMPUTE_OUTPUT_BYTES.saturating_sub(base_bytes.saturating_add(512));
-        let selection_bytes = bytes.min(selection_limit);
-        let mut remaining = selection_bytes;
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        for chunk in capability.output.iter().rev() {
-            if remaining == 0 {
+        let mut low = 0;
+        let mut high = bytes;
+        let mut selected = capability_output_snapshot(&snapshot, capability, requested_bytes, 0);
+        while low <= high {
+            let candidate_bytes = low + (high - low) / 2;
+            let candidate =
+                capability_output_snapshot(&snapshot, capability, requested_bytes, candidate_bytes);
+            if serde_json::to_vec(&candidate)
+                .is_ok_and(|value| value.len() <= MAX_COMPUTE_OUTPUT_BYTES)
+            {
+                selected = candidate;
+                low = candidate_bytes.saturating_add(1);
+            } else if candidate_bytes == 0 {
                 break;
-            }
-            let selected = utf8_suffix_at_most(&chunk.data, remaining);
-            remaining = remaining.saturating_sub(selected.len());
-            match chunk.channel {
-                OutputChannel::Stdout => stdout.push(selected),
-                OutputChannel::Stderr => stderr.push(selected),
+            } else {
+                high = candidate_bytes - 1;
             }
         }
-        stdout.reverse();
-        stderr.reverse();
-        let selected_bytes = selection_bytes - remaining;
-        snapshot["output"] = json!({
-            "capabilityId": capability.id, "stdout": stdout.concat(), "stderr": stderr.concat(),
-            "overwritten": capability.overwritten, "omitted": capability.output_bytes > selected_bytes,
-            "retainedBytes": capability.output_bytes, "selectedBytes": selected_bytes,
-            "requestedBytes": requested_bytes,
-            "requestCapped": selection_bytes
-                < usize::try_from(requested_bytes).unwrap_or(usize::MAX),
-        });
+        snapshot = selected;
     }
+    snapshot
+}
+
+fn capability_output_snapshot(
+    base: &Value,
+    capability: &CapabilityInvocation,
+    requested_bytes: u64,
+    selection_bytes: usize,
+) -> Value {
+    let mut snapshot = base.clone();
+    let mut remaining = selection_bytes;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    for chunk in capability.output.iter().rev() {
+        if remaining == 0 {
+            break;
+        }
+        let selected = utf8_suffix_at_most(&chunk.data, remaining);
+        remaining = remaining.saturating_sub(selected.len());
+        match chunk.channel {
+            OutputChannel::Stdout => stdout.push(selected),
+            OutputChannel::Stderr => stderr.push(selected),
+        }
+    }
+    stdout.reverse();
+    stderr.reverse();
+    let selected_bytes = selection_bytes - remaining;
+    snapshot["output"] = json!({
+        "capabilityId": capability.id, "stdout": stdout.concat(), "stderr": stderr.concat(),
+        "overwritten": capability.overwritten, "omitted": capability.output_bytes > selected_bytes,
+        "retainedBytes": capability.output_bytes, "selectedBytes": selected_bytes,
+        "requestedBytes": requested_bytes,
+        "requestCapped": selection_bytes
+            < usize::try_from(requested_bytes).unwrap_or(usize::MAX),
+    });
     snapshot
 }
 
@@ -3354,6 +3380,73 @@ export default {
         .await;
         assert_eq!(value["output"]["requestedBytes"], requested);
         assert_eq!(value["output"]["requestCapped"], true);
+    }
+
+    #[tokio::test]
+    async fn escape_heavy_capability_tail_fits_the_serialized_poll_envelope() {
+        let mut capability = test_capability();
+        for index in 0..16 {
+            let (channel, unit) = if index % 2 == 0 {
+                ("stdout", "\u{0001}\"")
+            } else {
+                ("stderr", "\n\\")
+            };
+            push_capability_output(&mut capability, channel, &unit.repeat(2_048));
+        }
+        assert_eq!(capability.output_bytes, MAX_CAPABILITY_OUTPUT_BYTES);
+
+        let job = ComputeJob {
+            id: "compute-escape-heavy".into(),
+            execution_id: "tool-escape-heavy".into(),
+            started: Instant::now(),
+            cancellation: CancellationToken::new(),
+            state: Mutex::new(ComputeJobState {
+                status: ComputeStatus::Running,
+                duration_ms: None,
+                result: None,
+                error: None,
+                capabilities: vec![capability],
+            }),
+            changed: Notify::new(),
+        };
+
+        let snapshot = job_snapshot(
+            &job,
+            Some((
+                "cap-test".into(),
+                MAX_REQUESTED_CAPABILITY_OUTPUT_BYTES as u64,
+                MAX_REQUESTED_CAPABILITY_OUTPUT_BYTES,
+            )),
+        )
+        .await;
+        let serialized = serde_json::to_vec(&snapshot).unwrap();
+        assert_eq!(snapshot["jobId"], "compute-escape-heavy");
+        assert_eq!(snapshot["status"], "running");
+        assert!(snapshot.get("output").is_some());
+        assert!(
+            snapshot["output"]["stdout"]
+                .as_str()
+                .unwrap()
+                .contains('\u{0001}')
+        );
+        assert!(snapshot["output"]["stdout"].as_str().unwrap().contains('"'));
+        assert!(
+            snapshot["output"]["stderr"]
+                .as_str()
+                .unwrap()
+                .contains('\n')
+        );
+        assert!(
+            snapshot["output"]["stderr"]
+                .as_str()
+                .unwrap()
+                .contains('\\')
+        );
+        assert!(snapshot["output"]["selectedBytes"].as_u64().unwrap() < 64 * 1024);
+        assert_eq!(snapshot["output"]["omitted"], true);
+        assert_eq!(snapshot["output"]["requestCapped"], true);
+        assert!(serialized.len() > MAX_COMPUTE_OUTPUT_BYTES - 32);
+        assert!(serialized.len() <= MAX_COMPUTE_OUTPUT_BYTES);
     }
 
     #[test]

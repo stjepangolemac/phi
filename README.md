@@ -197,7 +197,7 @@ The TUI traces every isolate capability call automatically. Calls appear immedia
 
 ## Resource policy
 
-The first release deliberately sets no source, wall-time, CPU, heap, stack, output, capability-call, or concurrency limits. External cancellation still terminates infinite generated-code loops and aborts pending plugin calls. The isolate executor and RPC boundary are the insertion points for future V8 and host-call limits without changing plugin or model-facing contracts. There is no OS sandbox.
+Compute results, poll envelopes, and retained capability output are each limited to 64 KiB. There are no source, wall-time, CPU, heap, stack, capability-call-count, or concurrency limits. External cancellation still terminates infinite generated-code loops and aborts pending plugin calls. The isolate executor and RPC boundary are the insertion points for future V8 and host-call limits without changing plugin or model-facing contracts. There is no OS sandbox.
 
 ## Sessions and observability
 
