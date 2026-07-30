@@ -63,8 +63,29 @@ async function terminateGroup(child, groupReady) {
   signal(child.pid, "SIGKILL");
 }
 
+async function validateShell(shell) {
+  const candidates = shell.includes("/")
+    ? [shell]
+    : (Deno.env.get("PATH") ?? "").split(":").map((directory) =>
+      `${directory || "."}/${shell}`
+    );
+  for (const candidate of candidates) {
+    try {
+      const info = await Deno.stat(candidate);
+      if (
+        info.isFile &&
+        (info.mode === null || (info.mode & 0o111) !== 0)
+      ) return;
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    }
+  }
+  throw new Error(`configured shell is not executable: ${shell}`);
+}
+
 export async function execute(command, stdin, context) {
   const shell = Deno.env.get("SHELL") || "/bin/sh";
+  await validateShell(shell);
   const marker = `\x1ephi-pgid:${crypto.randomUUID()}:`;
   const supervisor = [
     "set -m",
@@ -87,6 +108,7 @@ export async function execute(command, stdin, context) {
   const aborted = new Promise((resolve) => resolveAbort = resolve);
   const abort = () => resolveAbort();
   context.signal.addEventListener("abort", abort, { once: true });
+  if (context.signal.aborted) abort();
   const result = { stdout: "", stderr: "" };
   let resolveGroup;
   const groupReady = new Promise((resolve) => resolveGroup = resolve);

@@ -53,8 +53,12 @@ pub struct ModelSpec {
 
 pub type CoreCapabilityFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + 'static>>;
 pub type CapabilityEmitter = Arc<dyn Fn(&str, String) + Send + Sync + 'static>;
-pub type CoreCapabilityHandler =
-    Arc<dyn Fn(String, Value, CapabilityEmitter) -> CoreCapabilityFuture + Send + Sync + 'static>;
+pub type CoreCapabilityHandler = Arc<
+    dyn Fn(String, Value, CapabilityEmitter, CancellationToken) -> CoreCapabilityFuture
+        + Send
+        + Sync
+        + 'static,
+>;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -415,6 +419,11 @@ async fn op_capability_call(
         send_capability_completed(&dispatcher, call_id, name, started, None);
         return Ok(value.clone());
     }
+    if dispatcher.cancellation.is_cancelled() {
+        let message = "capability call was cancelled".to_owned();
+        send_capability_completed(&dispatcher, call_id, name, started, Some(message.clone()));
+        return Err(deno_error::JsErrorBox::generic(message));
+    }
     if let Some(handler) = &dispatcher.core_handler
         && name == "agent.run"
     {
@@ -431,7 +440,14 @@ async fn op_capability_call(
                 });
             }
         });
-        return match handler(name.clone(), arguments, emitter).await {
+        return match handler(
+            name.clone(),
+            arguments,
+            emitter,
+            dispatcher.cancellation.clone(),
+        )
+        .await
+        {
             Ok(value) => {
                 send_capability_completed(&dispatcher, call_id, name, started, None);
                 Ok(value)
@@ -523,7 +539,7 @@ fn send_capability_completed(
 
 deno_core::extension!(
     phi_execute,
-    ops = [op_capability_call],
+    ops = [op_capability_call, op_compute_settled],
     options = {
         dispatcher: Dispatcher,
     },
@@ -531,6 +547,11 @@ deno_core::extension!(
         state.put(options.dispatcher);
     }
 );
+
+#[deno_core::op2(fast)]
+fn op_compute_settled(state: &mut OpState) {
+    state.borrow::<Dispatcher>().cancellation.cancel();
+}
 
 pub async fn execute(
     host: Arc<PluginHost>,
@@ -575,9 +596,14 @@ pub async fn execute_with_dispatcher(
     events: Option<mpsc::UnboundedSender<ExecutionEvent>>,
     core_handler: Option<CoreCapabilityHandler>,
 ) -> Result<Value> {
+    // Capability calls have a shorter lifecycle than the caller's explicit
+    // cancellation token. Cancelling this child after JavaScript settles lets
+    // us stop unawaited calls without classifying a successful computation as
+    // user-cancelled.
+    let lifecycle_cancellation = cancellation.child_token();
     let dispatcher = Dispatcher {
         host: Arc::clone(&host),
-        cancellation: cancellation.clone(),
+        cancellation: lifecycle_cancellation.clone(),
         core_values: Arc::new(core_values),
         core_handler,
         events,
@@ -604,8 +630,12 @@ pub async fn execute_with_dispatcher(
         }
     });
     let _execution_watch = ExecutionWatch(Arc::clone(&done));
+    let settle = format!("__phiSettle_{}", Uuid::new_v4().simple());
     let source = format!(
-        r#"globalThis.__phiResult = (async () => {{
+        r#"const {settle} = globalThis.__phiInternalSettle;
+delete globalThis.__phiInternalSettle;
+globalThis.__phiResult = (async () => {{
+try {{
 const result = await (async () => {{
 {code}
 }})();
@@ -626,25 +656,42 @@ const validate = (value, path = "$") => {{
   throw new TypeError(`${{path}} is not JSON-compatible`);
 }};
 return validate(result);
+}} finally {{
+  {settle}();
+}}
 }})();"#
     );
-    if let Err(error) = runtime.execute_script("<phi:execute>", source) {
-        return Err(error.into());
+    let result = async {
+        runtime.execute_script("<phi:execute>", source)?;
+        let evaluation = runtime.execute_script("<phi:result>", "globalThis.__phiResult")?;
+        let resolve = runtime.resolve(evaluation);
+        let value = runtime
+            .with_event_loop_promise(resolve, Default::default())
+            .await
+            .context("compute JavaScript")?;
+        deno_core::scope!(scope, runtime);
+        let value = v8::Local::new(scope, value);
+        serde_v8::from_v8(scope, value).context(
+            "compute must return a JSON-compatible value (no undefined, functions, symbols, or cycles)",
+        )
     }
-    let evaluation = runtime.execute_script("<phi:result>", "globalThis.__phiResult")?;
-    let resolve = runtime.resolve(evaluation);
-    let value = runtime
-        .with_event_loop_promise(resolve, Default::default())
-        .await
-        .context("compute JavaScript")?;
+    .await;
+
+    lifecycle_cancellation.cancel();
+    // Keep polling the isolate on its owning thread until cancellation has
+    // reached every outstanding plugin/core op and their futures have really
+    // completed. Only then may the isolated Tokio runtime be dropped.
+    // Each cancelled, unawaited promise can surface as an event-loop error.
+    // Keep draining after those expected rejections until deno_core confirms
+    // that no pending ops remain.
+    while runtime.run_event_loop(Default::default()).await.is_err() {}
     if cancellation.is_cancelled() {
         bail!("cancelled");
     }
-    deno_core::scope!(scope, runtime);
-    let value = v8::Local::new(scope, value);
-    serde_v8::from_v8(scope, value).context(
-        "compute must return a JSON-compatible value (no undefined, functions, symbols, or cycles)",
-    )
+    // Rejections from promises the caller intentionally left unawaited are
+    // expected during cancellation. The event loop returning proves their ops
+    // have settled; it must not replace the computation's own result.
+    result
 }
 
 fn execution_snapshot() -> &'static [u8] {
@@ -739,7 +786,9 @@ fn bootstrap_source(capabilities: &[CapabilitySpec], direct_exec: bool) -> Resul
         ));
         source.push_str("}\n");
     }
-    source.push_str("})(globalThis.Deno.core.ops.op_capability_call);\ndelete globalThis.Deno;");
+    source.push_str(
+        "})(globalThis.Deno.core.ops.op_capability_call);\nObject.defineProperty(globalThis, '__phiInternalSettle', {value: globalThis.Deno.core.ops.op_compute_settled, configurable: true});\ndelete globalThis.Deno;",
+    );
     Ok(source)
 }
 
@@ -1057,7 +1106,7 @@ return results.map(result => result.status);
             returns: "test".into(),
             errors: "test".into(),
         };
-        let handler: CoreCapabilityHandler = Arc::new(|name, arguments, _emit| {
+        let handler: CoreCapabilityHandler = Arc::new(|name, arguments, _emit, _cancellation| {
             Box::pin(async move {
                 assert_eq!(name, "agent.run");
                 Ok(arguments)
@@ -1107,26 +1156,90 @@ return results.map(result => result.status);
 
     #[tokio::test(flavor = "current_thread")]
     async fn unawaited_capabilities_do_not_outlive_javascript_completion() {
-        let cwd = tempfile::tempdir().unwrap();
-        let marker = cwd.path().join("late.txt");
-        let (_state, host) = host(cwd.path()).await;
-        let capabilities = host.registry().capabilities.clone();
-        let code = format!(
-            "exec({{command: {}}}); return 'done';",
-            serde_json::to_string(&format!("sleep 0.1; touch {}", marker.display())).unwrap()
-        );
-        let value = execute(
-            host,
-            &capabilities,
-            HashMap::new(),
-            &code,
-            &CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(value, "done");
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        assert!(!marker.exists());
+        for fails in [false, true] {
+            let cwd = tempfile::tempdir().unwrap();
+            let marker = cwd.path().join("late.txt");
+            let (_state, host) = host(cwd.path()).await;
+            let capabilities = host.registry().capabilities.clone();
+            let command = format!(
+                "sh -c 'trap \"sleep 1; touch {}; exit\" TERM; sleep 1; touch {}' & wait",
+                marker.display(),
+                marker.display()
+            );
+            let terminal = if fails {
+                "throw new Error('boom');"
+            } else {
+                "return 'done';"
+            };
+            let code = format!(
+                "exec({{command: {}}}); {terminal}",
+                serde_json::to_string(&command).unwrap()
+            );
+            let started = Instant::now();
+            let result = execute(
+                host,
+                &capabilities,
+                HashMap::new(),
+                &code,
+                &CancellationToken::new(),
+            )
+            .await;
+            assert!(started.elapsed() >= std::time::Duration::from_millis(300));
+            if fails {
+                assert!(format!("{:#}", result.unwrap_err()).contains("boom"));
+            } else {
+                assert_eq!(result.unwrap(), "done");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+            assert!(!marker.exists());
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unawaited_core_capability_cleanup_precedes_javascript_completion() {
+        for fails in [false, true] {
+            let cwd = tempfile::tempdir().unwrap();
+            let (_state, host) = host(cwd.path()).await;
+            let cleaned = Arc::new(AtomicBool::new(false));
+            let cleaned_call = Arc::clone(&cleaned);
+            let handler: CoreCapabilityHandler =
+                Arc::new(move |_name, _arguments, _emit, cancellation| {
+                    let cleaned = Arc::clone(&cleaned_call);
+                    Box::pin(async move {
+                        cancellation.cancelled().await;
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                        cleaned.store(true, Ordering::Release);
+                        Err("child cancelled".into())
+                    })
+                });
+            let capability = CapabilitySpec {
+                name: "agent.run".into(),
+                signature: "agent(prompt)".into(),
+                description: "test".into(),
+                returns: "test".into(),
+                errors: "test".into(),
+            };
+            let terminal = if fails {
+                "throw new Error('boom');"
+            } else {
+                "return 'done';"
+            };
+            let result = execute_with_dispatcher(
+                host,
+                ExecutionCapabilities {
+                    specs: &[capability],
+                    direct_exec: false,
+                },
+                HashMap::new(),
+                &format!("agent('work'); {terminal}"),
+                &CancellationToken::new(),
+                None,
+                Some(handler),
+            )
+            .await;
+            assert!(cleaned.load(Ordering::Acquire));
+            assert_eq!(result.is_err(), fails);
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

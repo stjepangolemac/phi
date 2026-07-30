@@ -1269,42 +1269,41 @@ fn spawn_compute(
         let child_model = state.model.clone();
         let child_reasoning = state.reasoning.clone();
         let child_service_tier = state.service_tier.clone();
-        let child_cancellation = job.cancellation.clone();
         let child_observer = options.observability.clone();
         let parent_session_id = session_id.clone();
-        let core_handler: phi_js::CoreCapabilityHandler = Arc::new(move |name, arguments, emit| {
-            let host = Arc::clone(&child_host);
-            let registry = child_registry.clone();
-            let workspace = child_workspace.clone();
-            let model = child_model.clone();
-            let reasoning = child_reasoning.clone();
-            let service_tier = child_service_tier.clone();
-            let cancellation = child_cancellation.clone();
-            let observer = child_observer.clone();
-            let parent_session_id = parent_session_id.clone();
-            Box::pin(async move {
-                if name != "agent.run" {
-                    return Err(agent_error(
-                        "recursive_call",
-                        "subagents cannot spawn subagents",
-                    ));
-                }
-                run_child_agent(
-                    host,
-                    registry,
-                    workspace,
-                    model,
-                    reasoning,
-                    service_tier,
-                    arguments,
-                    &cancellation,
-                    observer,
-                    &parent_session_id,
-                    Some(emit),
-                )
-                .await
-            })
-        });
+        let core_handler: phi_js::CoreCapabilityHandler =
+            Arc::new(move |name, arguments, emit, cancellation| {
+                let host = Arc::clone(&child_host);
+                let registry = child_registry.clone();
+                let workspace = child_workspace.clone();
+                let model = child_model.clone();
+                let reasoning = child_reasoning.clone();
+                let service_tier = child_service_tier.clone();
+                let observer = child_observer.clone();
+                let parent_session_id = parent_session_id.clone();
+                Box::pin(async move {
+                    if name != "agent.run" {
+                        return Err(agent_error(
+                            "recursive_call",
+                            "subagents cannot spawn subagents",
+                        ));
+                    }
+                    run_child_agent(
+                        host,
+                        registry,
+                        workspace,
+                        model,
+                        reasoning,
+                        service_tier,
+                        arguments,
+                        &cancellation,
+                        observer,
+                        &parent_session_id,
+                        Some(emit),
+                    )
+                    .await
+                })
+            });
         let core_values = HashMap::from([(
             "phi.session".into(),
             json!({
@@ -2735,11 +2734,13 @@ mod tests {
         std::fs::write(
             &config,
             r#"
+import processPlugin from "phi:process";
+
 export default {
   model: "test-model",
   reasoning: "low",
   serviceTier: "default",
-  plugins: [{
+  plugins: [processPlugin(), {
     name: "test",
     instructions: "Child fixture instructions.",
     capabilities: [{
@@ -3054,7 +3055,7 @@ export default {
         let result = spawn_isolated_worker(move |runtime| {
             let worker_thread = format!("{:?}", std::thread::current().id());
             let core_handler: phi_js::CoreCapabilityHandler =
-                Arc::new(move |_name, _arguments, _emit| {
+                Arc::new(move |_name, _arguments, _emit, _cancellation| {
                     Box::pin(async move { Ok(json!(format!("{:?}", std::thread::current().id()))) })
                 });
             let cancellation = CancellationToken::new();
@@ -3820,6 +3821,102 @@ export default {
             ).await;
             assert_eq!(hidden["error"]["code"], "job_not_found");
         }).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn compute_terminal_status_waits_for_unawaited_exec_cleanup() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for fails in [false, true] {
+                    let cwd = tempfile::tempdir().unwrap();
+                    let marker = cwd.path().join("late.txt");
+                    let (home, host, registry) = child_test_host(cwd.path()).await;
+                    let options = RunOptions {
+                        workspace: cwd.path().to_owned(),
+                        config_path: home.path().join("config.js"),
+                        session_id: None,
+                        output_schema: None,
+                        observability: None,
+                    };
+                    let state = SessionState {
+                        messages: Vec::new(),
+                        model: "test-model".into(),
+                        reasoning: "low".into(),
+                        service_tier: "default".into(),
+                        compactions: 0,
+                    };
+                    let jobs = Arc::new(Mutex::new(HashMap::new()));
+                    let (done, _done_rx) = mpsc::unbounded_channel();
+                    let (events, mut events_rx) = mpsc::unbounded_channel();
+                    let cancellation = CancellationToken::new();
+                    let command = format!(
+                        "sh -c 'trap \"sleep 1; touch {}; exit\" TERM; sleep 1; touch {}' & wait",
+                        marker.display(),
+                        marker.display()
+                    );
+                    let terminal = if fails {
+                        "throw new Error('boom');"
+                    } else {
+                        "return 'done';"
+                    };
+                    let code = format!(
+                        "exec({{command: {}}}); {terminal}",
+                        serde_json::to_string(&command).unwrap()
+                    );
+                    let started = Instant::now();
+                    let detached = handle_compute_tool(
+                        "compute",
+                        json!({ "code": code, "detachAfterMs": 0 }),
+                        Arc::clone(&host),
+                        &registry,
+                        &options,
+                        &state,
+                        "session-cleanup",
+                        "tool-cleanup",
+                        &cancellation,
+                        Arc::clone(&jobs),
+                        done.clone(),
+                        events.clone(),
+                    )
+                    .await;
+                    assert_eq!(detached["status"], "running");
+                    let terminal = handle_compute_tool(
+                        "compute_poll",
+                        json!({ "jobId": detached["jobId"], "waitMs": 3000 }),
+                        host,
+                        &registry,
+                        &options,
+                        &state,
+                        "session-cleanup",
+                        "tool-cleanup",
+                        &cancellation,
+                        jobs,
+                        done,
+                        events,
+                    )
+                    .await;
+                    assert_eq!(
+                        terminal["status"],
+                        if fails { "failed" } else { "completed" }
+                    );
+                    assert_ne!(terminal["status"], "cancelled");
+                    assert!(started.elapsed() >= Duration::from_millis(300));
+                    assert_eq!(terminal["capabilityCounts"]["running"], 0);
+                    let mut capability_completed = false;
+                    while let Ok(event) = events_rx.try_recv() {
+                        capability_completed |=
+                            matches!(event, RuntimeEvent::CapabilityCompleted { .. });
+                    }
+                    assert!(capability_completed);
+                    tokio::time::sleep(Duration::from_millis(900)).await;
+                    assert!(
+                        !marker.exists(),
+                        "marker created after terminal: {terminal}; elapsed={:?}",
+                        started.elapsed()
+                    );
+                }
+            })
+            .await;
     }
 
     #[test]

@@ -98,6 +98,67 @@ async function isAlive(pid) {
   return status.success;
 }
 
+function executionContext() {
+  return {
+    cwd: Deno.cwd(),
+    signal: new AbortController().signal,
+    emit() {},
+  };
+}
+
+async function withShell(shell, run) {
+  const previous = Deno.env.get("SHELL");
+  try {
+    Deno.env.set("SHELL", shell);
+    return await run();
+  } finally {
+    if (previous === undefined) Deno.env.delete("SHELL");
+    else Deno.env.set("SHELL", previous);
+  }
+}
+
+Deno.test(
+  "exec rejects missing and nonexecutable configured shells",
+  async () => {
+    const directory = await Deno.makeTempDir();
+    try {
+      const missing = `${directory}/missing-shell`;
+      const nonexecutable = `${directory}/nonexecutable-shell`;
+      await Deno.writeTextFile(nonexecutable, "#!/bin/sh\nexit 0\n", {
+        mode: 0o600,
+      });
+      for (const shell of [missing, nonexecutable]) {
+        let message;
+        await withShell(shell, async () => {
+          try {
+            await execute("exit 0", undefined, executionContext());
+          } catch (error) {
+            message = error.message;
+          }
+        });
+        if (message !== `configured shell is not executable: ${shell}`) {
+          throw new Error(`unexpected shell launch error: ${message}`);
+        }
+      }
+    } finally {
+      await Deno.remove(directory, { recursive: true });
+    }
+  },
+);
+
+Deno.test(
+  "exec preserves a legitimate shell command exit 127",
+  async () => {
+    const result = await withShell(
+      "/bin/sh",
+      () => execute("exit 127", undefined, executionContext()),
+    );
+    if (result.success || result.exitCode !== 127) {
+      throw new Error(`unexpected exit result: ${JSON.stringify(result)}`);
+    }
+  },
+);
+
 Deno.test("exec cancellation force-kills and reaps TERM-resistant descendants", async () => {
   const controller = new AbortController();
   let output = "";
