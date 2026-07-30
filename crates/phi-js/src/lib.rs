@@ -739,7 +739,9 @@ pub fn validate_registry(registry: &Registry) -> Result<()> {
         if profile.name.is_empty()
             || profile.name.len() > 64
             || profile.name.trim() != profile.name
-            || profile.name.chars().any(char::is_control)
+            || profile.name.chars().any(|character| {
+                character.is_control() || matches!(character, '\u{2028}' | '\u{2029}')
+            })
             || !profile_names.insert(&profile.name)
         {
             bail!("invalid or duplicate agent profile: {}", profile.name);
@@ -747,7 +749,9 @@ pub fn validate_registry(registry: &Registry) -> Result<()> {
         if profile.description.is_empty()
             || profile.description.len() > 256
             || profile.description.trim() != profile.description
-            || profile.description.chars().any(char::is_control)
+            || profile.description.chars().any(|character| {
+                character.is_control() || matches!(character, '\u{2028}' | '\u{2029}')
+            })
         {
             bail!("invalid agent profile description: {}", profile.name);
         }
@@ -1019,6 +1023,14 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("unsupported reasoning in agent profile custom")
+        );
+        registry.agent_profiles[0].reasoning = "high".into();
+        registry.agent_profiles[0].description = "first\u{2028}second".into();
+        assert!(
+            validate_registry(&registry)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid agent profile description")
         );
     }
 
@@ -1587,6 +1599,10 @@ export default { model: "model", agentProfiles: __PROFILES__, plugins: [plugin] 
                     { "name": "same", "description": "two", "model": "model", "reasoning": "low", "serviceTier": "default" }
                 ]),
                 "duplicate agent profile: same",
+            ),
+            (
+                serde_json::json!([{ "name": "bad", "description": "first\u{2028}second", "model": "model", "reasoning": "low", "serviceTier": "default" }]),
+                "agent profile name and description must be single-line text",
             ),
         ] {
             std::fs::write(&config, source(profiles)).unwrap();
