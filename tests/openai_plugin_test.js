@@ -689,3 +689,63 @@ Deno.test("generic service unavailable stream failures are retried", async () =>
     }
   }
 });
+
+Deno.test("nested error events preserve diagnostics and retry classification", async () => {
+  const cases = [
+    ["invalid_request_error", "invalid_request", null],
+    ["authentication_error", "authentication_error", null],
+    ["insufficient_quota", "insufficient_quota", null],
+    ["bio_policy", "bio_policy", null],
+    ["capacity_error", "server_is_overloaded", null],
+    ["server_error", "service_unavailable_error", "stream"],
+  ];
+  for (const [type, code, retryKind] of cases) {
+    const failure = await expectError(
+      readSse(
+        stream({
+          type: "error",
+          message: "top-level fallback",
+          code: "top-level-code",
+          param: "top-level-param",
+          error: {
+            type,
+            code,
+            message: `nested ${code}`,
+            param: "nested-param",
+          },
+        }),
+        () => {},
+      ),
+      `nested ${code}`,
+    );
+    if (
+      failure.errorType !== type || failure.code !== code ||
+      failure.param !== "nested-param" || failure.retryKind !== retryKind
+    ) {
+      throw new Error(`nested diagnostics were not preserved: ${failure}`);
+    }
+  }
+});
+
+Deno.test("nested error events use top-level fallbacks and retry-after", async () => {
+  const failure = await expectError(
+    readSse(
+      stream({
+        type: "error",
+        message: "Please try again in 2s.",
+        code: "rate_limit_exceeded",
+        param: "prompt",
+        error: { type: "rate_limit_error" },
+      }),
+      () => {},
+    ),
+    "Please try again in 2s.",
+  );
+  if (
+    failure.errorType !== "rate_limit_error" ||
+    failure.code !== "rate_limit_exceeded" || failure.param !== "prompt" ||
+    failure.retryKind !== "stream" || failure.retryAfterMs !== 2000
+  ) {
+    throw new Error(`top-level fallback was not normalized: ${failure}`);
+  }
+});

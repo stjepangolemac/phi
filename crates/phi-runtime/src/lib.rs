@@ -188,6 +188,15 @@ pub struct Handle {
     pub events: mpsc::UnboundedReceiver<RuntimeEvent>,
     steering: mpsc::UnboundedSender<Vec<String>>,
     cancellation: CancellationToken,
+    _cancellation_guard: HandleCancellationGuard,
+}
+
+struct HandleCancellationGuard(CancellationToken);
+
+impl Drop for HandleCancellationGuard {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -691,7 +700,8 @@ pub fn start_messages(options: RunOptions, messages: Vec<String>) -> Handle {
     Handle {
         events: event_rx,
         steering: steering_tx,
-        cancellation,
+        cancellation: cancellation.clone(),
+        _cancellation_guard: HandleCancellationGuard(cancellation),
     }
 }
 
@@ -2817,6 +2827,16 @@ export default {
         if (prompt === "refusal") throw new Error("[agent.refusal] no");
         if (prompt === "incomplete") throw new Error("response incomplete");
         const results = params.messages.filter((message) => message.kind === "tool_result");
+        if (prompt === "drop-infinite" && results.length === 0) return {
+          toolCalls: [{ callId: "drop-infinite", name: "compute", arguments: JSON.stringify({
+            code: "while (true) {}",
+          }) }], messages: [],
+        };
+        if (prompt?.startsWith("drop-exec:") && results.length === 0) return {
+          toolCalls: [{ callId: "drop-exec", name: "compute", arguments: JSON.stringify({
+            code: `return await exec({command: ${JSON.stringify(prompt.slice(10))}});`,
+          }) }], messages: [],
+        };
         if (prompt === "child-lifecycle") {
           if (results.length === 0) return {
             toolCalls: [{ callId: "detach", name: "compute", arguments: JSON.stringify({
@@ -2944,6 +2964,129 @@ export default {
             None,
         )
         .await
+    }
+
+    fn runtime_test_options(home: &tempfile::TempDir, cwd: &Path) -> RunOptions {
+        RunOptions {
+            workspace: cwd.to_owned(),
+            config_path: home.path().join("config.js"),
+            session_id: None,
+            output_schema: None,
+            observability: None,
+        }
+    }
+
+    async fn take_events_and_drop(
+        mut handle: Handle,
+        ready: impl Fn(&RuntimeEvent) -> bool,
+    ) -> mpsc::UnboundedReceiver<RuntimeEvent> {
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(3), handle.events.recv())
+                .await
+                .expect("runtime did not start")
+                .expect("runtime channel closed before computation started");
+            if ready(&event) {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let (_replacement_tx, replacement_rx) = mpsc::unbounded_channel();
+        let events = std::mem::replace(&mut handle.events, replacement_rx);
+        drop(handle);
+        events
+    }
+
+    async fn await_runtime_channel_close(mut events: mpsc::UnboundedReceiver<RuntimeEvent>) {
+        tokio::time::timeout(Duration::from_secs(4), async move {
+            while events.recv().await.is_some() {}
+        })
+        .await
+        .expect("dropped Handle did not terminate its runtime and event channel");
+    }
+
+    fn process_is_alive(pid: u32) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    #[tokio::test]
+    async fn dropping_handle_cancels_infinite_javascript_and_closes_events() {
+        let cwd = tempfile::tempdir().unwrap();
+        let (home, fixture_host, _) = child_test_host(cwd.path()).await;
+        drop(fixture_host);
+        let handle = start(
+            runtime_test_options(&home, cwd.path()),
+            "drop-infinite".into(),
+        );
+        let events = take_events_and_drop(
+            handle,
+            |event| matches!(event, RuntimeEvent::ToolStarted { name, .. } if name == "compute"),
+        )
+        .await;
+        await_runtime_channel_close(events).await;
+    }
+
+    #[tokio::test]
+    async fn dropping_handle_kills_and_reaps_term_resistant_shell_tree() {
+        let cwd = tempfile::tempdir().unwrap();
+        let parent_pid = cwd.path().join("parent.pid");
+        let child_pid = cwd.path().join("child.pid");
+        let marker = cwd.path().join("late-marker");
+        let command = format!(
+            "trap '' TERM; echo $$ > {}; sh -c 'trap \"\" TERM; echo $$ > {}; sleep 1; touch {}; while :; do sleep 1; done' & wait",
+            parent_pid.display(),
+            child_pid.display(),
+            marker.display(),
+        );
+        let (home, fixture_host, _) = child_test_host(cwd.path()).await;
+        drop(fixture_host);
+        let mut handle = start(
+            runtime_test_options(&home, cwd.path()),
+            format!("drop-exec:{command}"),
+        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if parent_pid.exists() && child_pid.exists() {
+                    break;
+                }
+                tokio::select! {
+                    event = handle.events.recv() => {
+                        event.expect("runtime stopped early");
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+            }
+        })
+        .await
+        .expect("shell tree did not start");
+        let parent = fs::read_to_string(&parent_pid)
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap();
+        let child = fs::read_to_string(&child_pid)
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap();
+        let (_replacement_tx, replacement_rx) = mpsc::unbounded_channel();
+        let events = std::mem::replace(&mut handle.events, replacement_rx);
+        drop(handle);
+        await_runtime_channel_close(events).await;
+        assert!(
+            !process_is_alive(parent),
+            "shell leader survived Handle drop"
+        );
+        assert!(
+            !process_is_alive(child),
+            "shell descendant survived Handle drop"
+        );
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        assert!(!marker.exists(), "cancelled shell descendant wrote marker");
     }
 
     #[tokio::test(flavor = "current_thread")]

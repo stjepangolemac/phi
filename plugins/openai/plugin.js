@@ -212,31 +212,43 @@ function retryDelayFromMessage(message) {
   return match[2].toLowerCase() === "ms" ? value : value * 1000;
 }
 
+function normalizedResponseError(error, fallback, defaultMessage) {
+  const nested = error && typeof error === "object" ? error : {};
+  const top = fallback && typeof fallback === "object" ? fallback : {};
+  const type = nested.type ?? top.error_type;
+  const code = nested.code ?? top.code ?? type;
+  const message = nested.message ?? top.message ?? code ?? defaultMessage;
+  const param = nested.param ?? top.param;
+  const retryAfterMs = nested.retryAfterMs ?? nested.retry_after_ms ??
+    top.retryAfterMs ?? top.retry_after_ms ??
+    (code === "rate_limit_exceeded"
+      ? retryDelayFromMessage(message)
+      : undefined);
+  return {
+    message,
+    type,
+    code,
+    param,
+    retryable: !NON_RETRYABLE_STREAM_CODES.has(code) &&
+      !NON_RETRYABLE_STREAM_CODES.has(type),
+    retryAfterMs,
+  };
+}
+
 function responseFailure(event) {
   if (event.type === "error") {
-    const code = event.code || event.type;
-    return {
-      message: event.message || code || "unknown streaming error",
-      type: event.error?.type ?? event.error_type,
-      code,
-      param: event.param,
-      retryable: !NON_RETRYABLE_STREAM_CODES.has(code),
-    };
+    return normalizedResponseError(
+      event.error,
+      event,
+      "unknown streaming error",
+    );
   }
   if (event.type === "response.failed") {
-    const error = event.response?.error ?? {};
-    const message = error.message || error.code || "response failed";
-    const code = error.code || error.type;
-    return {
-      message,
-      type: error.type,
-      code: error.code,
-      param: error.param,
-      retryable: !NON_RETRYABLE_STREAM_CODES.has(code),
-      retryAfterMs: code === "rate_limit_exceeded"
-        ? retryDelayFromMessage(message)
-        : undefined,
-    };
+    return normalizedResponseError(
+      event.response?.error,
+      event.response,
+      "response failed",
+    );
   }
   if (event.type === "response.incomplete") {
     return {

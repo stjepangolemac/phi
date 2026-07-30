@@ -149,12 +149,16 @@ Deno.test(
 Deno.test(
   "exec preserves a legitimate shell command exit 127",
   async () => {
+    const started = performance.now();
     const result = await withShell(
       "/bin/sh",
       () => execute("exit 127", undefined, executionContext()),
     );
     if (result.success || result.exitCode !== 127) {
       throw new Error(`unexpected exit result: ${JSON.stringify(result)}`);
+    }
+    if (performance.now() - started >= 250) {
+      throw new Error("empty process group incurred the TERM grace delay");
     }
   },
 );
@@ -235,3 +239,42 @@ Deno.test("exec cancellation kills resistant background child after shell exits"
   }
   throw new Error(`processes survived cancellation: ${pids.join(", ")}`);
 });
+
+Deno.test("exec reaps fully redirected background descendants before resolving", async () => {
+  const directory = await Deno.makeTempDir();
+  const pidFile = `${directory}/child.pid`;
+  const marker = `${directory}/late-marker`;
+  try {
+    const started = performance.now();
+    const result = await execute(
+      `sh -c 'trap "" TERM; echo $$ > ${pidFile}; sleep 1; touch ${marker}' </dev/null >/dev/null 2>&1 & while [ ! -s ${pidFile} ]; do sleep 0.01; done; exit 0`,
+      undefined,
+      executionContext(),
+    );
+    if (!result.success || result.exitCode !== 0) {
+      throw new Error(`unexpected exit result: ${JSON.stringify(result)}`);
+    }
+    const pid = Number((await Deno.readTextFile(pidFile)).trim());
+    if (!Number.isSafeInteger(pid) || await isAlive(pid)) {
+      throw new Error(`background descendant survived exec: ${pid}`);
+    }
+    if (await exists(marker)) {
+      throw new Error("background descendant wrote marker");
+    }
+    if (performance.now() - started < 250) {
+      throw new Error("TERM-resistant process group skipped KILL grace");
+    }
+  } finally {
+    await Deno.remove(directory, { recursive: true });
+  }
+});
+
+async function exists(path) {
+  try {
+    await Deno.stat(path);
+    return true;
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return false;
+    throw error;
+  }
+}

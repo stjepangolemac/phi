@@ -47,20 +47,23 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 function signal(pid, name) {
   try {
     Deno.kill(pid, name);
+    return true;
   } catch {
     // Races with normal completion are expected.
+    return false;
   }
 }
 
-async function terminateGroup(child, groupReady) {
+async function terminateGroup(child, groupReady, signalLeader) {
   // The supervisor reports the job-control process group before waiting. It
   // remains a valid target when the command shell exits before a descendant.
   const group = await groupReady;
-  if (group !== null) signal(-group, "SIGTERM");
-  signal(child.pid, "SIGTERM");
+  const groupSignalled = group !== null && signal(-group, "SIGTERM");
+  const leaderSignalled = signalLeader && signal(child.pid, "SIGTERM");
+  if (!groupSignalled && !leaderSignalled) return;
   await delay(300);
   if (group !== null) signal(-group, "SIGKILL");
-  signal(child.pid, "SIGKILL");
+  if (signalLeader) signal(child.pid, "SIGKILL");
 }
 
 async function validateShell(shell) {
@@ -167,13 +170,18 @@ export async function execute(command, stdin, context) {
       aborted.then(() => true),
     ]);
     if (wasAborted || context.signal.aborted) {
-      await terminateGroup(child, groupReady);
+      await terminateGroup(child, groupReady, true);
       // Group SIGKILL closes inherited pipes; completion reaps the supervisor
       // and settles every stream and stdin operation.
       await completion;
       context.signal.throwIfAborted();
     }
     settled = await completion;
+    // A successful shell may leave fully redirected descendants behind after
+    // its leader exits. Always clean the owned job-control group before the
+    // capability becomes terminal; an empty group returns without a grace
+    // delay, and the leader's original status remains authoritative.
+    await terminateGroup(child, groupReady, false);
     const failure = settled.find((entry) => entry.status === "rejected");
     if (failure) throw failure.reason;
     context.signal.throwIfAborted();
