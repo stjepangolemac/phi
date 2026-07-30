@@ -29,6 +29,6 @@ One persistent `deno -A` process per Phi process loads all configured plugins. P
 
 Cancellation terminates synchronous infinite V8 execution and propagates an `AbortSignal` to pending plugin calls. Host death fails every in-flight call. The runtime may restart the host once, rebuild the registry, and never replays an uncertain operation.
 
-The Rust dispatcher owns `agent()`. It bypasses plugin capability dispatch and runs a re-entrant child provider/compute loop with a new ephemeral ID, empty history, inherited model settings and working directory, and a registry cloned from the parent with `agent.run` removed. Explicit child output may enter the parent capability's bounded visible-output tail, but hidden reasoning never does. Labels are observability metadata only.
+The Rust dispatcher owns `agent()`. It bypasses plugin capability dispatch and runs a re-entrant child provider/compute loop with a new ephemeral ID, empty history, inherited working directory, and a registry cloned from the parent with `agent.run` removed. Children inherit exact parent model settings unless an operator-configured profile atomically supplies model, reasoning, and service tier. Explicit child output may enter the parent capability's bounded visible-output tail, but hidden reasoning never does. Labels are observability metadata only.
 
 OpenAI server-managed compaction is provider behavior. Phi does not run a local context compactor.

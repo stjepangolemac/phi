@@ -292,7 +292,7 @@ struct ProviderToolCall {
     arguments: String,
 }
 
-const PREVIOUS_DEFAULT_CONFIG: &str = r#"import openai from "phi:openai";
+const LEGACY_DEFAULT_CONFIG: &str = r#"import openai from "phi:openai";
 import files from "phi:files";
 import search from "phi:search";
 import patch from "phi:patch";
@@ -303,6 +303,21 @@ export default {
   reasoning: "low",
   serviceTier: "default",
   plugins: [openai(), files(), search(), patch(), process()],
+};
+"#;
+
+const PREVIOUS_DEFAULT_CONFIG: &str = r#"import openai from "phi:openai";
+import files from "phi:files";
+import search from "phi:search";
+import patch from "phi:patch";
+import process from "phi:process";
+import skills from "phi:skills";
+
+export default {
+  model: "gpt-5.6-luna",
+  reasoning: "low",
+  serviceTier: "default",
+  plugins: [openai(), files(), search(), patch(), process(), skills()],
 };
 "#;
 
@@ -317,6 +332,29 @@ export default {
   model: "gpt-5.6-luna",
   reasoning: "low",
   serviceTier: "default",
+  agentProfiles: [
+    {
+      name: "fast",
+      description: "Simple, bounded, primarily mechanical work.",
+      model: "gpt-5.6-luna",
+      reasoning: "low",
+      serviceTier: "default",
+    },
+    {
+      name: "balanced",
+      description: "Ordinary investigation and implementation.",
+      model: "gpt-5.6-terra",
+      reasoning: "medium",
+      serviceTier: "default",
+    },
+    {
+      name: "deep",
+      description: "Difficult, ambiguous, high-consequence, or adversarial reasoning.",
+      model: "gpt-5.6-sol",
+      reasoning: "high",
+      serviceTier: "default",
+    },
+  ],
   plugins: [openai(), files(), search(), patch(), process(), skills()],
 };
 "#;
@@ -358,7 +396,12 @@ pub fn initialize_at(home: &phi_core::home::PhiHome) -> Result<()> {
         serde_json::to_string_pretty(&json!({ "imports": imports }))?.as_bytes(),
     )?;
     match fs::read_to_string(home.config()) {
-        Ok(config) if config == PREVIOUS_DEFAULT_CONFIG => {
+        Ok(config)
+            if matches!(
+                config.as_str(),
+                LEGACY_DEFAULT_CONFIG | PREVIOUS_DEFAULT_CONFIG
+            ) =>
+        {
             write_if_changed(&home.config(), DEFAULT_CONFIG.as_bytes())?;
         }
         Ok(_) => {}
@@ -803,15 +846,8 @@ async fn run_inner(
         returns: "{ id, cwd, model, reasoning, serviceTier }.".into(),
         errors: "Does not fail during an active compute call.".into(),
     });
-    registry.capabilities.push(phi_js::CapabilitySpec {
-        name: "agent.run".into(),
-        signature: "agent(prompt, { label?, output? })".into(),
-        description:
-            "Run an isolated subagent with the current model; subagents cannot spawn subagents."
-                .into(),
-        returns: "A string, or parsed JSON when output is supplied.".into(),
-        errors: "Fails on provider, cancellation, schema, or output errors.".into(),
-    });
+    let agent_capability = agent_capability(&registry.agent_profiles);
+    registry.capabilities.push(agent_capability);
     let (session, mut state) = resolve_session_with_registry(&options, &registry)?;
     if let Some(observer) = &options.observability {
         observer.bind_session(session.id(), session.dir());
@@ -1780,12 +1816,22 @@ struct ChildRequest {
     prompt: String,
     label: Option<String>,
     output: Option<Value>,
+    profile: Option<String>,
 }
 
 fn parse_child_request(arguments: Value) -> std::result::Result<ChildRequest, String> {
     let object = arguments
         .as_object()
         .ok_or_else(|| agent_error("invalid_schema", "agent arguments must be an object"))?;
+    if let Some(unknown) = object
+        .keys()
+        .find(|key| !matches!(key.as_str(), "prompt" | "label" | "output" | "profile"))
+    {
+        return Err(agent_error(
+            "invalid_schema",
+            format!("unknown agent option: {unknown}"),
+        ));
+    }
     let prompt = object
         .get("prompt")
         .and_then(Value::as_str)
@@ -1804,10 +1850,24 @@ fn parse_child_request(arguments: Value) -> std::result::Result<ChildRequest, St
     if let Some(schema) = &output {
         validate_schema(schema, "$")?;
     }
+    let profile = match object.get("profile") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(profile)) if !profile.is_empty() => Some(profile.clone()),
+        Some(Value::String(_)) => {
+            return Err(agent_error(
+                "invalid_schema",
+                "profile must be a non-empty string",
+            ));
+        }
+        Some(_) => {
+            return Err(agent_error("invalid_schema", "profile must be a string"));
+        }
+    };
     Ok(ChildRequest {
         prompt,
         label,
         output,
+        profile,
     })
 }
 
@@ -1816,9 +1876,9 @@ async fn run_child_agent(
     host: Arc<PluginHost>,
     mut registry: Registry,
     workspace: PathBuf,
-    model: String,
-    reasoning: String,
-    service_tier: String,
+    inherited_model: String,
+    inherited_reasoning: String,
+    inherited_service_tier: String,
     arguments: Value,
     cancellation: &CancellationToken,
     observer: Option<Observability>,
@@ -1826,6 +1886,22 @@ async fn run_child_agent(
     output: Option<phi_js::CapabilityEmitter>,
 ) -> std::result::Result<Value, String> {
     let request = parse_child_request(arguments)?;
+    let (model, reasoning, service_tier) = if let Some(name) = &request.profile {
+        let profile = registry
+            .agent_profiles
+            .iter()
+            .find(|profile| profile.name == *name)
+            .ok_or_else(|| {
+                agent_error("invalid_profile", format!("unknown agent profile: {name}"))
+            })?;
+        (
+            profile.model.clone(),
+            profile.reasoning.clone(),
+            profile.service_tier.clone(),
+        )
+    } else {
+        (inherited_model, inherited_reasoning, inherited_service_tier)
+    };
     registry
         .capabilities
         .retain(|capability| capability.name != "agent.run");
@@ -1850,6 +1926,10 @@ async fn run_child_agent(
                 "parent_session_id": parent_session_id,
                 "child_id": child_id,
                 "label": request.label,
+                "profile": request.profile,
+                "model": model,
+                "reasoning": reasoning,
+                "service_tier": service_tier,
             }),
         );
     }
@@ -2370,6 +2450,7 @@ fn resolve_session(options: &RunOptions) -> Result<(phi_core::session::Session, 
         exposures: phi_js::RegistryExposures { direct_exec: false },
         capabilities: Vec::new(),
         models: Vec::new(),
+        agent_profiles: Vec::new(),
     };
     resolve_session_with_registry(options, &registry)
 }
@@ -2460,6 +2541,43 @@ fn load_session_state(options: &RunOptions, id: &str) -> Result<SessionState> {
     let home = home_for_config(&options.config_path)?;
     let session = phi_core::session::Session::open(&home.sessions(), id)?;
     Ok(serde_json::from_str(&session.load_state()?)?)
+}
+
+fn agent_capability(profiles: &[phi_js::AgentProfileSpec]) -> phi_js::CapabilitySpec {
+    let (signature, profile_documentation) = if profiles.is_empty() {
+        ("agent(prompt, { label?, output? })", String::new())
+    } else {
+        let catalog = profiles
+            .iter()
+            .map(|profile| {
+                format!(
+                    "- {} — {}",
+                    serde_json::to_string(&profile.name).expect("profile name serializes"),
+                    profile.description
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        (
+            "agent(prompt, { label?, output?, profile? })",
+            format!(
+                " Omit profile to inherit the current model settings. Configured profiles:\n{catalog}"
+            ),
+        )
+    };
+    phi_js::CapabilitySpec {
+        name: "agent.run".into(),
+        signature: signature.into(),
+        description: format!(
+            "Run an isolated subagent; subagents cannot spawn subagents.{profile_documentation}"
+        ),
+        returns: "A string, or parsed JSON when output is supplied.".into(),
+        errors: if profiles.is_empty() {
+            "Fails on provider, cancellation, schema, or output errors.".into()
+        } else {
+            "Fails on an unknown profile, provider, cancellation, schema, or output error.".into()
+        },
+    }
 }
 
 fn system_prompt(registry: &Registry) -> String {
@@ -2788,6 +2906,13 @@ export default {
   model: "test-model",
   reasoning: "low",
   serviceTier: "default",
+  agentProfiles: [{
+    name: "careful custom",
+    description: "Use the profile model with stronger reasoning.",
+    model: "profile-model",
+    reasoning: "high",
+    serviceTier: "fast",
+  }],
   plugins: [processPlugin(), {
     name: "test",
     instructions: "Child fixture instructions.",
@@ -2815,6 +2940,17 @@ export default {
         }
         if (prompt === "structured") {
           return { output: '{"answer":"ok"}', turnComplete: true, messages: [] };
+        }
+        if (prompt === "settings") {
+          return {
+            output: JSON.stringify({
+              model: params.model,
+              reasoning: params.reasoning,
+              serviceTier: params.serviceTier,
+            }),
+            turnComplete: true,
+            messages: [],
+          };
         }
         if (prompt === "inspect-instructions") {
           return {
@@ -2908,6 +3044,17 @@ export default {
       reasoning: ["low"],
       defaultServiceTier: "default",
       serviceTiers: ["default"],
+      strictJsonSchemaCapable: true,
+    }, {
+      id: "profile-model",
+      label: "profile-model",
+      description: "profile test",
+      provider: "test-provider",
+      contextWindow: 10000,
+      defaultReasoning: "medium",
+      reasoning: ["medium", "high"],
+      defaultServiceTier: "default",
+      serviceTiers: ["default", "fast"],
       strictJsonSchemaCapable: true,
     }],
   }],
@@ -3142,6 +3289,150 @@ export default {
         .await
         .unwrap();
         assert_eq!(structured, json!({ "answer": "ok" }));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn child_profiles_override_atomically_without_leaking_to_siblings() {
+        let cwd = tempfile::tempdir().unwrap();
+        let (_state, host, registry) = child_test_host(cwd.path()).await;
+        let inherited_cancellation = CancellationToken::new();
+        let profiled_cancellation = CancellationToken::new();
+        let inherited = run_child_agent(
+            Arc::clone(&host),
+            registry.clone(),
+            cwd.path().to_owned(),
+            "test-model".into(),
+            "low".into(),
+            "default".into(),
+            json!({ "prompt": "settings" }),
+            &inherited_cancellation,
+            None,
+            "parent",
+            None,
+        );
+        let profiled = run_child_agent(
+            Arc::clone(&host),
+            registry.clone(),
+            cwd.path().to_owned(),
+            "test-model".into(),
+            "low".into(),
+            "default".into(),
+            json!({ "prompt": "settings", "profile": "careful custom" }),
+            &profiled_cancellation,
+            None,
+            "parent",
+            None,
+        );
+        let (inherited, profiled) = tokio::join!(inherited, profiled);
+        let inherited: Value = serde_json::from_str(inherited.unwrap().as_str().unwrap()).unwrap();
+        let profiled: Value = serde_json::from_str(profiled.unwrap().as_str().unwrap()).unwrap();
+        assert_eq!(
+            inherited,
+            json!({ "model": "test-model", "reasoning": "low", "serviceTier": "default" })
+        );
+        assert_eq!(
+            profiled,
+            json!({ "model": "profile-model", "reasoning": "high", "serviceTier": "fast" })
+        );
+
+        let error = run_child_agent(
+            host,
+            registry,
+            cwd.path().to_owned(),
+            "test-model".into(),
+            "low".into(),
+            "default".into(),
+            json!({ "prompt": "settings", "profile": "missing" }),
+            &CancellationToken::new(),
+            None,
+            "parent",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "[agent.invalid_profile] unknown agent profile: missing"
+        );
+    }
+
+    #[test]
+    fn agent_capability_lists_only_configured_profiles() {
+        let inherited_only = agent_capability(&[]);
+        assert_eq!(
+            inherited_only.signature,
+            "agent(prompt, { label?, output? })"
+        );
+        assert!(!inherited_only.description.contains("profile"));
+
+        let profiles = vec![
+            phi_js::AgentProfileSpec {
+                name: "careful custom".into(),
+                description: "Use stronger reasoning.".into(),
+                model: "model".into(),
+                reasoning: "high".into(),
+                service_tier: "default".into(),
+            },
+            phi_js::AgentProfileSpec {
+                name: "quick".into(),
+                description: "Use for bounded work.".into(),
+                model: "model".into(),
+                reasoning: "low".into(),
+                service_tier: "default".into(),
+            },
+        ];
+        let configured = agent_capability(&profiles);
+        assert_eq!(
+            configured.signature,
+            "agent(prompt, { label?, output?, profile? })"
+        );
+        assert!(
+            configured
+                .description
+                .contains("Omit profile to inherit the current model settings")
+        );
+        assert!(configured.description.contains("\"careful custom\""));
+        assert!(configured.description.contains("Use stronger reasoning."));
+        assert!(
+            configured.description.find("careful custom").unwrap()
+                < configured.description.find("quick").unwrap()
+        );
+        let mut registry = Registry {
+            protocol_version: phi_js::PROTOCOL_VERSION,
+            default_model: "model".into(),
+            default_reasoning: "low".into(),
+            default_service_tier: "default".into(),
+            instructions: Vec::new(),
+            exposures: phi_js::RegistryExposures { direct_exec: false },
+            capabilities: vec![configured],
+            models: Vec::new(),
+            agent_profiles: profiles,
+        };
+        let prompt = system_prompt(&registry);
+        assert!(prompt.contains("agent(prompt, { label?, output?, profile? })"));
+        registry.capabilities = vec![agent_capability(&[])];
+        let inherited_prompt = system_prompt(&registry);
+        assert!(inherited_prompt.contains("agent(prompt, { label?, output? })"));
+        assert!(!inherited_prompt.contains("profile?"));
+    }
+
+    #[test]
+    fn child_request_rejects_raw_overrides_and_invalid_profile_types() {
+        for arguments in [
+            json!({ "prompt": "test", "model": "other" }),
+            json!({ "prompt": "test", "reasoning": "high" }),
+            json!({ "prompt": "test", "serviceTier": "fast" }),
+        ] {
+            assert!(
+                parse_child_request(arguments)
+                    .unwrap_err()
+                    .contains("unknown agent option")
+            );
+        }
+        assert_eq!(
+            parse_child_request(json!({ "prompt": "test", "profile": 1 })).unwrap_err(),
+            "[agent.invalid_schema] profile must be a string"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -3384,6 +3675,7 @@ export default {
                 errors: "Fails when absent.".into(),
             }],
             models: Vec::new(),
+            agent_profiles: Vec::new(),
         };
         let prompt = system_prompt(&registry);
         for expected in [
@@ -3411,7 +3703,7 @@ export default {
     }
 
     #[test]
-    fn initialization_enables_skills_without_overwriting_custom_configs() {
+    fn initialization_migrates_earlier_defaults_without_overwriting_custom_configs() {
         let fresh = tempfile::tempdir().unwrap();
         let fresh_home = phi_core::home::PhiHome {
             root: fresh.path().to_owned(),
@@ -3439,6 +3731,18 @@ export default {
         initialize_at(&previous_home).unwrap();
         assert_eq!(
             fs::read_to_string(previous_home.config()).unwrap(),
+            DEFAULT_CONFIG
+        );
+
+        let legacy = tempfile::tempdir().unwrap();
+        let legacy_home = phi_core::home::PhiHome {
+            root: legacy.path().to_owned(),
+        };
+        fs::create_dir_all(&legacy_home.root).unwrap();
+        fs::write(legacy_home.config(), LEGACY_DEFAULT_CONFIG).unwrap();
+        initialize_at(&legacy_home).unwrap();
+        assert_eq!(
+            fs::read_to_string(legacy_home.config()).unwrap(),
             DEFAULT_CONFIG
         );
 
@@ -4296,6 +4600,7 @@ export default {
                 service_tiers: vec!["default".into(), "fast".into()],
                 strict_json_schema_capable: false,
             }],
+            agent_profiles: Vec::new(),
         };
         let selected = SessionState {
             messages: Vec::new(),

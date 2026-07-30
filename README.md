@@ -86,13 +86,20 @@ export default {
   model: "gpt-5.6-luna",
   reasoning: "low",
   serviceTier: "default",
+  agentProfiles: [
+    { name: "fast", description: "Simple, bounded, primarily mechanical work.", model: "gpt-5.6-luna", reasoning: "low", serviceTier: "default" },
+    { name: "balanced", description: "Ordinary investigation and implementation.", model: "gpt-5.6-terra", reasoning: "medium", serviceTier: "default" },
+    { name: "deep", description: "Difficult, ambiguous, high-consequence, or adversarial reasoning.", model: "gpt-5.6-sol", reasoning: "high", serviceTier: "default" },
+  ],
   plugins: [openai(), files(), search(), patch(), process(), skills()],
 };
 ```
 
 Configuration may use normal local, JSR, npm, or HTTPS Deno imports. Deno owns dependency fetching and caching; `$PHI_HOME/deno.lock` is its lockfile. There is no Phi plugin installer, plugin lock, update command, source-precedence system, or workspace override.
 
-On upgrade, Phi migrates only the byte-for-byte unmodified previous default configuration to enable the bundled skills plugin. Customized existing configurations are never rewritten; opt in by importing `skills` from `phi:skills` and adding `skills()` to the `plugins` array.
+On upgrade, Phi migrates only byte-for-byte unmodified earlier default configurations to the current defaults. Customized existing configurations are never rewritten; they may opt into skills and agent profiles explicitly.
+
+`agentProfiles` is an optional ordered array of operator-defined child-agent presets. Each entry has an arbitrary unique `name`, a short `description`, and a complete `model`, `reasoning`, and `serviceTier` selection. Configuration loading and reload validate every selection against the active model catalog. Up to 64 profiles are allowed; names are at most 64 UTF-8 bytes and descriptions at most 256, both non-empty single-line text. Omit the array or use `[]` to offer no profiles.
 
 `preferences.json` stores the last model, reasoning effort, and service tier selected with `/model`, `/reasoning`, or `/service-tier`. These selections override the `config.js` defaults for new sessions. Phi ignores invalid or unavailable saved selections and uses the active model defaults.
 
@@ -181,9 +188,9 @@ The provider message phase controls turn completion. Commentary remains progress
 - `exec({ command, stdin?, label? })`: run through `$SHELL -lc` to completion, incrementally publishing visible stdout/stderr while retaining `{ success, exitCode, stdout, stderr }` as its result.
 - `web.search({ query })`: a separate OpenAI Responses request with hosted web search.
 - `phi.session()`: current session identifier, starting directory, model, reasoning effort, and service tier.
-- `agent(prompt, { label?, output? })`: run a fresh isolated child Phi agent with the current model, working directory, and configured capabilities. The child cannot call `agent()` recursively. It returns final text, or parsed schema-validated JSON when `output` is a strict JSON Schema. `label` is local tracing metadata and is never sent to the model.
+- `agent(prompt, { label?, output?, profile? })`: run a fresh isolated child Phi agent with the current working directory and configured capabilities. Omitting `profile` inherits the parent's exact model settings. A configured profile atomically selects its model, reasoning, and service tier for that child only. The generated capability documentation lists active profile names and descriptions in configuration order; when none exist, `profile` and the catalog are omitted. The child cannot call `agent()` recursively. It returns final text, or parsed schema-validated JSON when `output` is a strict JSON Schema. `label` is local tracing metadata and is never sent to the model.
 
-Child agents start with only their prompt: they do not inherit parent messages, provider items, or durable session history, and their commentary, reasoning, and tool activity do not enter the parent transcript. They use the same child-scoped `compute`/`compute_poll`/`compute_cancel` lifecycle, including detach thresholds, bounded polls and output selection. Parent cancellation aborts all child jobs plus provider, isolate, plugin, and shell work. Structured output is rejected before execution when the selected provider does not support native strict schemas. Stable failures use `[agent.CODE]` prefixes: `provider_failure`, `cancelled`, `refusal`, `invalid_schema`, `invalid_json`, `schema_validation_failed`, `incomplete_response`, `unsupported_provider`, and `recursive_call`.
+Child agents start with only their prompt: they do not inherit parent messages, provider items, or durable session history, and their commentary, reasoning, and tool activity do not enter the parent transcript. They use the same child-scoped `compute`/`compute_poll`/`compute_cancel` lifecycle, including detach thresholds, bounded polls and output selection. Parent cancellation aborts all child jobs plus provider, isolate, plugin, and shell work. Structured output is rejected before execution when the selected provider does not support native strict schemas. Stable failures use `[agent.CODE]` prefixes: `invalid_profile`, `provider_failure`, `cancelled`, `refusal`, `invalid_schema`, `invalid_json`, `schema_validation_failed`, `incomplete_response`, `unsupported_provider`, and `recursive_call`.
 
 Detached computation completion wakes the active session, allowing the agent to poll final output even after its previous turn finished. Jobs are session-scoped and live only while Phi remains open. PTYs, workflows, and planning are intentionally absent; `agent()` is the sole core-owned child orchestration primitive.
 

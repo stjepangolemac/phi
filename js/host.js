@@ -3,6 +3,9 @@ import { isBundledProcessPlugin } from "phi:process";
 const PROTOCOL_VERSION = 1;
 const MAX_PLUGIN_INSTRUCTIONS_BYTES = 32 * 1024;
 const MAX_TOTAL_INSTRUCTIONS_BYTES = 64 * 1024;
+const MAX_AGENT_PROFILES = 64;
+const MAX_AGENT_PROFILE_NAME_BYTES = 64;
+const MAX_AGENT_PROFILE_DESCRIPTION_BYTES = 256;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const configPath = Deno.args[0];
@@ -159,6 +162,73 @@ async function loadRegistry() {
   const defaultModel = config.model ?? "gpt-5.6-luna";
   const selected = models.get(defaultModel);
   if (!selected) throw new Error(`unknown default model: ${defaultModel}`);
+  const agentProfiles = config.agentProfiles ?? [];
+  if (!Array.isArray(agentProfiles) || agentProfiles.length > MAX_AGENT_PROFILES) {
+    throw new Error(
+      `agentProfiles must be an array with at most ${MAX_AGENT_PROFILES} entries`,
+    );
+  }
+  const profileNames = new Set();
+  for (const profile of agentProfiles) {
+    if (!profile || typeof profile !== "object" || Array.isArray(profile)) {
+      throw new Error("each agent profile must be an object");
+    }
+    for (const key of [
+      "name",
+      "description",
+      "model",
+      "reasoning",
+      "serviceTier",
+    ]) {
+      assertString(profile[key], `agent profile ${key}`);
+    }
+    const profileKeys = Object.keys(profile);
+    if (
+      profileKeys.length !== 5 ||
+      profileKeys.some((key) =>
+        !["name", "description", "model", "reasoning", "serviceTier"].includes(
+          key,
+        )
+      )
+    ) {
+      throw new Error("agent profile has unknown or missing fields");
+    }
+    if (
+      encoder.encode(profile.name).byteLength > MAX_AGENT_PROFILE_NAME_BYTES ||
+      encoder.encode(profile.description).byteLength >
+        MAX_AGENT_PROFILE_DESCRIPTION_BYTES
+    ) {
+      throw new Error("agent profile name or description is too long");
+    }
+    if (
+      profile.name !== profile.name.trim() ||
+      profile.description !== profile.description.trim() ||
+      /[\u0000-\u001f\u007f]/u.test(profile.name) ||
+      /[\u0000-\u001f\u007f]/u.test(profile.description)
+    ) {
+      throw new Error("agent profile name and description must be single-line text");
+    }
+    if (profileNames.has(profile.name)) {
+      throw new Error(`duplicate agent profile: ${profile.name}`);
+    }
+    profileNames.add(profile.name);
+    const profileModel = models.get(profile.model);
+    if (!profileModel) {
+      throw new Error(
+        `unknown model in agent profile ${profile.name}: ${profile.model}`,
+      );
+    }
+    if (!profileModel.reasoning.includes(profile.reasoning)) {
+      throw new Error(
+        `unsupported reasoning in agent profile ${profile.name}: ${profile.reasoning}`,
+      );
+    }
+    if (!profileModel.serviceTiers.includes(profile.serviceTier)) {
+      throw new Error(
+        `unsupported service tier in agent profile ${profile.name}: ${profile.serviceTier}`,
+      );
+    }
+  }
   return {
     config,
     capabilities,
@@ -175,6 +245,13 @@ async function loadRegistry() {
         metadata
       ),
       models: [...models.values()],
+      agentProfiles: agentProfiles.map((profile) => ({
+        name: profile.name,
+        description: profile.description,
+        model: profile.model,
+        reasoning: profile.reasoning,
+        serviceTier: profile.serviceTier,
+      })),
     },
   };
 }

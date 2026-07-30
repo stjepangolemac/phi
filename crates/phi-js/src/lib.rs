@@ -51,6 +51,16 @@ pub struct ModelSpec {
     pub strict_json_schema_capable: bool,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentProfileSpec {
+    pub name: String,
+    pub description: String,
+    pub model: String,
+    pub reasoning: String,
+    pub service_tier: String,
+}
+
 pub type CoreCapabilityFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + 'static>>;
 pub type CapabilityEmitter = Arc<dyn Fn(&str, String) + Send + Sync + 'static>;
 pub type CoreCapabilityHandler = Arc<
@@ -72,6 +82,8 @@ pub struct Registry {
     pub exposures: RegistryExposures,
     pub capabilities: Vec<CapabilitySpec>,
     pub models: Vec<ModelSpec>,
+    #[serde(default)]
+    pub agent_profiles: Vec<AgentProfileSpec>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -211,6 +223,7 @@ impl PluginHost {
                 exposures: RegistryExposures { direct_exec: false },
                 capabilities: Vec::new(),
                 models: Vec::new(),
+                agent_profiles: Vec::new(),
             },
             notifications: notifications.clone(),
         });
@@ -718,6 +731,52 @@ pub fn validate_registry(registry: &Registry) -> Result<()> {
     if registry.exposures.direct_exec != (process_exec == 1) {
         bail!("invalid direct exec exposure metadata");
     }
+    if registry.agent_profiles.len() > 64 {
+        bail!("too many agent profiles");
+    }
+    let mut profile_names = std::collections::HashSet::new();
+    for profile in &registry.agent_profiles {
+        if profile.name.is_empty()
+            || profile.name.len() > 64
+            || profile.name.trim() != profile.name
+            || profile.name.chars().any(char::is_control)
+            || !profile_names.insert(&profile.name)
+        {
+            bail!("invalid or duplicate agent profile: {}", profile.name);
+        }
+        if profile.description.is_empty()
+            || profile.description.len() > 256
+            || profile.description.trim() != profile.description
+            || profile.description.chars().any(char::is_control)
+        {
+            bail!("invalid agent profile description: {}", profile.name);
+        }
+        let model = registry
+            .models
+            .iter()
+            .find(|model| model.id == profile.model)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "unknown model in agent profile {}: {}",
+                    profile.name,
+                    profile.model
+                )
+            })?;
+        if !model.reasoning.contains(&profile.reasoning) {
+            bail!(
+                "unsupported reasoning in agent profile {}: {}",
+                profile.name,
+                profile.reasoning
+            );
+        }
+        if !model.service_tiers.contains(&profile.service_tier) {
+            bail!(
+                "unsupported service tier in agent profile {}: {}",
+                profile.name,
+                profile.service_tier
+            );
+        }
+    }
     Ok(())
 }
 
@@ -907,6 +966,7 @@ mod tests {
             exposures: RegistryExposures { direct_exec: true },
             capabilities: Vec::new(),
             models: Vec::new(),
+            agent_profiles: Vec::new(),
         };
         assert_eq!(
             validate_registry(&registry).unwrap_err().to_string(),
@@ -920,6 +980,46 @@ mod tests {
         );
         registry.exposures.direct_exec = true;
         assert!(validate_registry(&registry).is_ok());
+    }
+
+    #[test]
+    fn registry_validates_agent_profile_model_settings() {
+        let mut registry = Registry {
+            protocol_version: PROTOCOL_VERSION,
+            default_model: "model".into(),
+            default_reasoning: "low".into(),
+            default_service_tier: "default".into(),
+            instructions: Vec::new(),
+            exposures: RegistryExposures { direct_exec: false },
+            capabilities: Vec::new(),
+            models: vec![ModelSpec {
+                id: "model".into(),
+                label: "model".into(),
+                description: "test".into(),
+                provider: "provider".into(),
+                context_window: 1,
+                default_reasoning: "low".into(),
+                reasoning: vec!["low".into(), "high".into()],
+                default_service_tier: "default".into(),
+                service_tiers: vec!["default".into(), "fast".into()],
+                strict_json_schema_capable: false,
+            }],
+            agent_profiles: vec![AgentProfileSpec {
+                name: "custom".into(),
+                description: "test".into(),
+                model: "model".into(),
+                reasoning: "high".into(),
+                service_tier: "fast".into(),
+            }],
+        };
+        validate_registry(&registry).unwrap();
+        registry.agent_profiles[0].reasoning = "missing".into();
+        assert!(
+            validate_registry(&registry)
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported reasoning in agent profile custom")
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1426,6 +1526,77 @@ return results.map(result => result.status);
                 .iter()
                 .any(|capability| capability.name == "process.exec")
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn host_validates_agent_profiles_on_load_and_reload() {
+        let cwd = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let config = state.path().join("config.js");
+        let import_map = state.path().join("import_map.json");
+        write_process_import_map(&import_map, &root);
+        let source = |profiles: serde_json::Value| {
+            r#"
+const plugin = {
+  name: "test",
+  providers: [{ name: "provider", async generate() { return {}; } }],
+  models: [{
+    id: "model", label: "model", description: "test", provider: "provider",
+    contextWindow: 1, defaultReasoning: "low", reasoning: ["low", "high"],
+    defaultServiceTier: "default", serviceTiers: ["default", "fast"],
+  }],
+};
+export default { model: "model", agentProfiles: __PROFILES__, plugins: [plugin] };
+"#
+            .replace("__PROFILES__", &profiles.to_string())
+        };
+        let valid = serde_json::json!([{
+            "name": "custom profile 🧪", "description": "Use stronger reasoning.",
+            "model": "model", "reasoning": "high", "serviceTier": "fast"
+        }]);
+        std::fs::write(&config, source(valid)).unwrap();
+        let host = PluginHost::start(
+            &root.join("js/host.js"),
+            &config,
+            cwd.path(),
+            state.path(),
+            &import_map,
+            &state.path().join("deno.lock"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(host.registry().agent_profiles[0].name, "custom profile 🧪");
+
+        for (profiles, expected) in [
+            (
+                serde_json::json!([{ "name": "bad", "description": "test", "model": "missing", "reasoning": "low", "serviceTier": "default" }]),
+                "unknown model in agent profile bad",
+            ),
+            (
+                serde_json::json!([{ "name": "bad", "description": "test", "model": "model", "reasoning": "missing", "serviceTier": "default" }]),
+                "unsupported reasoning in agent profile bad",
+            ),
+            (
+                serde_json::json!([{ "name": "bad", "description": "test", "model": "model", "reasoning": "low", "serviceTier": "missing" }]),
+                "unsupported service tier in agent profile bad",
+            ),
+            (
+                serde_json::json!([
+                    { "name": "same", "description": "one", "model": "model", "reasoning": "low", "serviceTier": "default" },
+                    { "name": "same", "description": "two", "model": "model", "reasoning": "low", "serviceTier": "default" }
+                ]),
+                "duplicate agent profile: same",
+            ),
+        ] {
+            std::fs::write(&config, source(profiles)).unwrap();
+            let error = host
+                .request("reload", serde_json::json!({}), &CancellationToken::new())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "unexpected error: {error}");
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

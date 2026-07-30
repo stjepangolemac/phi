@@ -8,7 +8,7 @@ The bundled skills plugin discovers direct children at `$PHI_HOME/skills/<name>/
 
 Required frontmatter is a supported top-level scalar `name` and `description`. Names use 1–64 lowercase ASCII letters, digits, and hyphens, without edge or consecutive hyphens, and match the skill directory. Unknown scalar fields and unsupported optional metadata are ignored when required fields remain unambiguous. Optional `license`, `compatibility`, `metadata`, and `allowed-tools` fields have no runtime semantics; Phi does not enforce `allowed-tools`. Invalid skills warn and are skipped without failing configuration. The generated catalog always identifies the resolved roots and contains metadata and `SKILL.md` paths only.
 
-Initialization migrates only the byte-for-byte unmodified previous default config to add `phi:skills`. Customized existing configs are preserved and must explicitly import `skills` from `phi:skills` and include `skills()` in their plugin array.
+Initialization migrates only byte-for-byte unmodified earlier default configs to the current defaults. Customized existing configs are preserved and opt into later defaults explicitly.
 
 ```text
 $PHI_HOME/
@@ -28,9 +28,14 @@ export default {
   model: "gpt-5.6-luna",
   reasoning: "low",
   serviceTier: "default",
+  agentProfiles: [
+    { name: "fast", description: "Simple bounded work.", model: "gpt-5.6-luna", reasoning: "low", serviceTier: "default" },
+  ],
   plugins: [pluginFactory(), anotherPlugin()],
 };
 ```
+
+`agentProfiles` is optional and ordered. Each entry requires a unique arbitrary name, a short description, and model, reasoning, and service-tier values supported by the active model catalog. Loading and reload validate all entries. The generated `agent()` documentation lists configured names and descriptions in array order. Omission or `[]` removes `profile` from that documentation and makes every child inherit its parent's model settings.
 
 Use standard Deno local, JSR, npm, or HTTPS imports. Deno owns its cache and `$PHI_HOME/deno.lock`; Phi has no installer, updater, revision lock, or installed-plugin directory. The materialized import map supplies the official `phi:*` aliases used by the default config.
 
