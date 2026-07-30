@@ -4560,6 +4560,20 @@ return { input, child, capability, directory };
                 Arc::clone(&jobs), done.clone(), events.clone(),
             ).await;
             assert_eq!(absolute["input"], "absolute");
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&reusable, cwd.path().join("reusable-link.js"))
+                    .unwrap();
+                let symlinked = handle_compute_tool(
+                    "compute", json!({
+                        "path": "reusable-link.js", "input": "symlink"
+                    }),
+                    Arc::clone(&host), &registry, &options, &state, "session-a", "tool-symlink", &cancellation,
+                    Arc::clone(&jobs), done.clone(), events.clone(),
+                ).await;
+                assert_eq!(symlinked["input"], "symlink");
+                assert_eq!(symlinked["capability"]["value"], "isolated");
+            }
 
             let snapshot_script = cwd.path().join("snapshot.js");
             fs::write(
@@ -4598,6 +4612,20 @@ return { input, child, capability, directory };
                     .unwrap()
                     .contains(broken_script.canonicalize().unwrap().to_str().unwrap())
             );
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&broken_script, cwd.path().join("broken-link.js"))
+                    .unwrap();
+                let broken_link = handle_compute_tool(
+                    "compute", json!({ "path": "broken-link.js" }),
+                    Arc::clone(&host), &registry, &options, &state, "session-a", "tool-broken-link", &cancellation,
+                    Arc::clone(&jobs), done.clone(), events.clone(),
+                ).await;
+                assert_eq!(broken_link["error"]["code"], "compute_failed");
+                let message = broken_link["error"]["message"].as_str().unwrap();
+                assert!(message.contains(broken_script.canonicalize().unwrap().to_str().unwrap()));
+                assert!(!message.contains("broken-link.js"));
+            }
 
             let before_threshold = handle_compute_tool(
                 "compute", json!({ "code": "return await fixture.read();", "detachAfterMs": 1000 }),
