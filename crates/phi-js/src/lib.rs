@@ -682,9 +682,10 @@ pub async fn execute_with_dispatcher_source(
 delete globalThis.__phiInternalSettle;
 globalThis.__phiResult = (async () => {{
 try {{
-const result = await (async (input) => {{
+const input = {input};
+const result = await (async () => {{
 {code}
-}})({input});
+}})();
 const validate = (value, path = "$") => {{
   if (value === null || typeof value === "string" || typeof value === "boolean") return value;
   if (typeof value === "number" && Number.isFinite(value)) return value;
@@ -1228,6 +1229,28 @@ return {{
         .await
         .unwrap();
         assert_eq!(omitted, serde_json::json!("undefined"));
+        for code in [
+            "const input = 'legacy const'; return input;",
+            "let input = 'legacy let'; return input;",
+        ] {
+            let result = execute_with_dispatcher_source(
+                Arc::clone(&host),
+                ExecutionCapabilities {
+                    specs: &capabilities,
+                    direct_exec,
+                },
+                HashMap::new(),
+                code,
+                "/tmp/reusable-compute.js",
+                Some(&serde_json::json!("outer")),
+                &cancellation,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(result.as_str().unwrap().starts_with("legacy"));
+        }
 
         for code in ["const broken = ;", "throw new Error('runtime marker');"] {
             let error = execute_with_dispatcher_source(

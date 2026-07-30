@@ -1137,10 +1137,16 @@ async fn handle_compute_tool(
             if !has_only(arguments, &["code", "path", "input", "detachAfterMs"]) {
                 return compute_error("invalid_arguments", "compute has unknown options");
             }
-            let source = match resolve_compute_source(arguments, &options.workspace).await {
-                Ok(source) => source,
-                Err(message) => return compute_error("invalid_arguments", message),
-            };
+            let source =
+                match resolve_compute_source(arguments, &options.workspace, parent_cancellation)
+                    .await
+                {
+                    Ok(source) => source,
+                    Err(_) if parent_cancellation.is_cancelled() => {
+                        return compute_error("cancelled", "computation was cancelled");
+                    }
+                    Err(message) => return compute_error("invalid_arguments", message),
+                };
             let detach_after_ms = match optional_nonnegative(arguments.get("detachAfterMs")) {
                 Ok(value) => value,
                 Err(message) => return compute_error("invalid_arguments", message),
@@ -1310,6 +1316,7 @@ struct ComputeSource {
 async fn resolve_compute_source(
     arguments: &serde_json::Map<String, Value>,
     workspace: &Path,
+    cancellation: &CancellationToken,
 ) -> std::result::Result<ComputeSource, String> {
     let has_code = arguments.contains_key("code");
     let has_path = arguments.contains_key("path");
@@ -1339,11 +1346,11 @@ async fn resolve_compute_source(
         workspace.join(path)
     };
     let display = path.display().to_string();
-    let (path, code) = tokio::task::spawn_blocking(move || {
+    let loading = tokio::task::spawn_blocking(move || {
         let path = path
             .canonicalize()
             .map_err(|error| format!("cannot resolve compute script {display}: {error}"))?;
-        let mut file = fs::File::open(&path)
+        let mut file = open_compute_script(&path)
             .map_err(|error| format!("cannot read compute script {}: {error}", path.display()))?;
         let metadata = file.metadata().map_err(|error| {
             format!("cannot inspect compute script {}: {error}", path.display())
@@ -1360,14 +1367,29 @@ async fn resolve_compute_source(
         let code = String::from_utf8(bytes)
             .map_err(|_| format!("compute script is not valid UTF-8: {}", path.display()))?;
         Ok::<_, String>((path, code))
-    })
-    .await
-    .map_err(|error| format!("compute script loader stopped: {error}"))??;
+    });
+    let (path, code) = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => return Err("compute script loading was cancelled".into()),
+        result = loading => result
+            .map_err(|error| format!("compute script loader stopped: {error}"))??,
+    };
     Ok(ComputeSource {
         code,
         name: path.display().to_string(),
         input,
     })
+}
+
+fn open_compute_script(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    options.open(path)
 }
 
 fn spawn_isolated_worker<T, F>(run: F) -> tokio::task::JoinHandle<Result<T>>
@@ -4070,12 +4092,14 @@ export default {
     #[tokio::test]
     async fn compute_source_resolution_validates_forms_and_snapshots_files() {
         let cwd = tempfile::tempdir().unwrap();
+        let cancellation = CancellationToken::new();
         let relative = cwd.path().join("saved.js");
         fs::write(&relative, "return {version: 1, input};").unwrap();
         let arguments = json!({ "path": "saved.js", "input": null });
-        let source = resolve_compute_source(arguments.as_object().unwrap(), cwd.path())
-            .await
-            .unwrap();
+        let source =
+            resolve_compute_source(arguments.as_object().unwrap(), cwd.path(), &cancellation)
+                .await
+                .unwrap();
         assert_eq!(source.code, "return {version: 1, input};");
         assert_eq!(source.input, Some(Value::Null));
         assert_eq!(
@@ -4086,9 +4110,13 @@ export default {
         assert_eq!(source.code, "return {version: 1, input};");
 
         let absolute_arguments = json!({ "path": relative.canonicalize().unwrap() });
-        let absolute = resolve_compute_source(absolute_arguments.as_object().unwrap(), cwd.path())
-            .await
-            .unwrap();
+        let absolute = resolve_compute_source(
+            absolute_arguments.as_object().unwrap(),
+            cwd.path(),
+            &cancellation,
+        )
+        .await
+        .unwrap();
         assert_eq!(absolute.code, "return {version: 2};");
         assert_eq!(absolute.input, None);
 
@@ -4099,23 +4127,51 @@ export default {
             json!({ "path": "" }),
         ] {
             assert!(
-                resolve_compute_source(arguments.as_object().unwrap(), cwd.path())
+                resolve_compute_source(arguments.as_object().unwrap(), cwd.path(), &cancellation,)
                     .await
                     .is_err()
             );
         }
         assert!(
-            resolve_compute_source(json!({ "path": "." }).as_object().unwrap(), cwd.path())
-                .await
-                .unwrap_err()
-                .contains("not a regular file")
+            resolve_compute_source(
+                json!({ "path": "." }).as_object().unwrap(),
+                cwd.path(),
+                &cancellation,
+            )
+            .await
+            .unwrap_err()
+            .contains("not a regular file")
         );
+        #[cfg(unix)]
+        {
+            let fifo = cwd.path().join("pipe.js");
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(&fifo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let error = tokio::time::timeout(
+                Duration::from_secs(1),
+                resolve_compute_source(
+                    json!({ "path": "pipe.js" }).as_object().unwrap(),
+                    cwd.path(),
+                    &cancellation,
+                ),
+            )
+            .await
+            .expect("FIFO validation blocked")
+            .unwrap_err();
+            assert!(error.contains("not a regular file"), "{error}");
+        }
         let invalid = cwd.path().join("invalid.js");
         fs::write(&invalid, [0xff, 0xfe]).unwrap();
         assert!(
             resolve_compute_source(
                 json!({ "path": "invalid.js" }).as_object().unwrap(),
-                cwd.path()
+                cwd.path(),
+                &cancellation,
             )
             .await
             .unwrap_err()
@@ -4130,6 +4186,7 @@ export default {
             let error = resolve_compute_source(
                 json!({ "path": "unreadable.js" }).as_object().unwrap(),
                 cwd.path(),
+                &cancellation,
             )
             .await
             .unwrap_err();
@@ -4139,11 +4196,24 @@ export default {
         assert!(
             resolve_compute_source(
                 json!({ "path": "missing.js" }).as_object().unwrap(),
-                cwd.path()
+                cwd.path(),
+                &cancellation,
             )
             .await
             .unwrap_err()
             .contains("cannot resolve compute script")
+        );
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert_eq!(
+            resolve_compute_source(
+                json!({ "path": "saved.js" }).as_object().unwrap(),
+                cwd.path(),
+                &cancelled,
+            )
+            .await
+            .unwrap_err(),
+            "compute script loading was cancelled"
         );
     }
 
