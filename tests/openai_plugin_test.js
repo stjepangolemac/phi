@@ -51,10 +51,9 @@ Deno.test("provider exposes exactly the compute lifecycle tools", () => {
   const compute = tools.find((tool) => tool.name === "compute");
   for (
     const expected of [
-      "orchestration JavaScript in a fresh isolate",
-      "sequence, branch, iterate, transform, verify",
-      "parallelize independent capability calls",
-      "compact JSON",
+      "inline or saved orchestration JavaScript",
+      "exactly one of code or path",
+      "JSON-compatible input",
     ]
   ) {
     if (!compute.description.includes(expected)) {
@@ -73,6 +72,20 @@ Deno.test("provider exposes exactly the compute lifecycle tools", () => {
     if (!compute.parameters.properties.code.description.includes(expected)) {
       throw new Error("code description missing " + expected);
     }
+  }
+  if (compute.parameters.required !== undefined) {
+    throw new Error("compute source exclusivity must be enforced by core");
+  }
+  for (const property of ["code", "path", "input", "detachAfterMs"]) {
+    if (!(property in compute.parameters.properties)) {
+      throw new Error("compute schema missing " + property);
+    }
+  }
+  if (!compute.parameters.properties.path.description.includes("UTF-8")) {
+    throw new Error("compute path description missing UTF-8 semantics");
+  }
+  if (!compute.parameters.properties.input.description.includes("undefined")) {
+    throw new Error("compute input description missing omission semantics");
   }
 });
 

@@ -14,7 +14,7 @@ Phi is a Rust-hosted JavaScript code-mode harness.
 
 ## Trust boundaries
 
-Each model `compute` call receives a fresh V8 context with modern JavaScript and promises. It has no module loader or ambient filesystem, network, environment, or subprocess API. Frozen namespaced globals plus direct core `agent()`, `phi.session()`, and shell `exec()` call one internal async Rust op. Only JSON-compatible results cross back, with a 64 KiB serialized limit.
+Each model `compute` call receives a fresh V8 context with modern JavaScript and promises. Source may be inline or one core-loaded UTF-8 file snapshot, with optional JSON `input`; file paths are source names, not modules. The isolate has no module loader or ambient filesystem, network, environment, or subprocess API. Frozen namespaced globals plus direct core `agent()`, `phi.session()`, and shell `exec()` call one internal async Rust op. Only JSON-compatible results cross back, with a 64 KiB serialized limit.
 
 One persistent `deno -A` process per Phi process loads all configured plugins. Plugins are fully trusted and have normal user authority. Rust does not sandbox them, proxy their network calls, or manage their secrets.
 

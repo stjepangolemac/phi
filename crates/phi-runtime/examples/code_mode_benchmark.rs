@@ -50,15 +50,17 @@ async fn main() -> Result<()> {
     let lifecycle_schema = serde_json::to_vec(&json!([
         {
             "type": "function", "name": "compute",
-            "description": "Run orchestration JavaScript in a fresh isolate: sequence, branch, iterate, transform, verify, and parallelize independent capability calls. Return compact JSON. Set detachAfterMs to detach caller waiting without stopping the computation.",
+            "description": "Run inline or saved orchestration JavaScript in a fresh isolate. Supply exactly one of code or path, optionally with JSON-compatible input. Set detachAfterMs to detach caller waiting without stopping the computation.",
             "strict": false,
             "parameters": {
                 "type": "object",
                 "properties": {
                     "code": { "type": "string", "description": "Async function body. Keep deterministically implied work and raw intermediates in code; use Promise.all for independent calls. JavaScript only, never shell syntax; use direct exec({command, stdin?}) for shell commands." },
+                    "path": { "type": "string", "description": "Readable UTF-8 async-function-body file. Relative paths use Phi's starting directory; absolute paths are allowed." },
+                    "input": { "description": "Optional JSON-compatible value exposed to the script as input. Omission yields undefined." },
                     "detachAfterMs": { "type": "integer", "minimum": 0 }
                 },
-                "required": ["code"], "additionalProperties": false
+                "additionalProperties": false
             }
         },
         {

@@ -1,25 +1,25 @@
 {
   "environment": {
-    "rustProcessRssKiB": 25344,
-    "denoHostRssKiB": 50032,
-    "hostStartupMs": 42.950167
+    "rustProcessRssKiB": 25968,
+    "denoHostRssKiB": 49904,
+    "hostStartupMs": 25.443666
   },
   "promptSchemaTokensEstimated": {
     "directCapabilities": 428,
-    "codeModeLifecycle": 387
+    "codeModeLifecycle": 444
   },
   "atomic": {
     "direct": {
       "completionRate": 1.0,
       "retries": 0,
-      "latencyMs": 1.3177919999999999,
-      "totalContextTokensEstimated": 5764
+      "latencyMs": 0.8835,
+      "totalContextTokensEstimated": 6429
     },
     "codeMode": {
       "completionRate": 1.0,
       "retries": 0,
-      "latencyMs": 31.5,
-      "totalContextTokensEstimated": 5741
+      "latencyMs": 29.710458,
+      "totalContextTokensEstimated": 6463
     }
   },
   "fanout": {
@@ -27,14 +27,14 @@
     "direct": {
       "completionRate": 1.0,
       "retries": 0,
-      "latencyMs": 9.111291000000001,
-      "totalContextTokensEstimated": 43120
+      "latencyMs": 9.625917,
+      "totalContextTokensEstimated": 48440
     },
     "codeMode": {
       "completionRate": 1.0,
       "retries": 0,
-      "latencyMs": 5.1202499999999995,
-      "totalContextTokensEstimated": 442
+      "latencyMs": 4.954833,
+      "totalContextTokensEstimated": 500
     }
   },
   "notes": [

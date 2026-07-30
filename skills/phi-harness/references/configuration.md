@@ -45,4 +45,6 @@ Every new turn, including a resumed session, reloads the current configuration. 
 
 Skill discovery follows that same lifecycle. Later turns and resumed sessions can observe skill additions, edits, removals, and configuration changes; Phi does not store immutable skill-catalog snapshots in sessions.
 
+Reusable compute scripts have no registry or required location. They may be packaged beside a skill or stored anywhere else readable. A skill can document a script path and its expected JSON input; `compute({ path, input })` snapshots and runs that async-function-body source without granting it additional privileges.
+
 Compute results, poll envelopes, and retained capability output are each limited to 64 KiB. There are no source, CPU, wall-time, memory, stack, call-count, or concurrency limits.

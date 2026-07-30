@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
@@ -1134,11 +1134,12 @@ async fn handle_compute_tool(
     };
     match name {
         "compute" => {
-            if !has_only(arguments, &["code", "detachAfterMs"]) {
+            if !has_only(arguments, &["code", "path", "input", "detachAfterMs"]) {
                 return compute_error("invalid_arguments", "compute has unknown options");
             }
-            let Some(code) = arguments.get("code").and_then(Value::as_str) else {
-                return compute_error("invalid_arguments", "code must be a string");
+            let source = match resolve_compute_source(arguments, &options.workspace).await {
+                Ok(source) => source,
+                Err(message) => return compute_error("invalid_arguments", message),
             };
             let detach_after_ms = match optional_nonnegative(arguments.get("detachAfterMs")) {
                 Ok(value) => value,
@@ -1167,7 +1168,7 @@ async fn handle_compute_tool(
                 options.clone(),
                 state.clone(),
                 session_id.to_owned(),
-                code.to_owned(),
+                source,
                 completed,
                 runtime_events,
             );
@@ -1299,6 +1300,76 @@ fn compute_error(code: &str, message: impl std::fmt::Display) -> Value {
     json!({ "error": { "code": code, "message": message.to_string() } })
 }
 
+#[derive(Debug)]
+struct ComputeSource {
+    code: String,
+    name: String,
+    input: Option<Value>,
+}
+
+async fn resolve_compute_source(
+    arguments: &serde_json::Map<String, Value>,
+    workspace: &Path,
+) -> std::result::Result<ComputeSource, String> {
+    let has_code = arguments.contains_key("code");
+    let has_path = arguments.contains_key("path");
+    if has_code == has_path {
+        return Err("exactly one of code or path must be supplied".into());
+    }
+    let input = arguments.get("input").cloned();
+    if has_code {
+        let code = arguments["code"]
+            .as_str()
+            .ok_or("code must be a string")?
+            .to_owned();
+        return Ok(ComputeSource {
+            code,
+            name: "<phi:compute>".into(),
+            input,
+        });
+    }
+    let path = arguments["path"]
+        .as_str()
+        .filter(|path| !path.is_empty())
+        .ok_or("path must be a non-empty string")?;
+    let path = PathBuf::from(path);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        workspace.join(path)
+    };
+    let display = path.display().to_string();
+    let (path, code) = tokio::task::spawn_blocking(move || {
+        let path = path
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve compute script {display}: {error}"))?;
+        let mut file = fs::File::open(&path)
+            .map_err(|error| format!("cannot read compute script {}: {error}", path.display()))?;
+        let metadata = file.metadata().map_err(|error| {
+            format!("cannot inspect compute script {}: {error}", path.display())
+        })?;
+        if !metadata.is_file() {
+            return Err(format!(
+                "compute script is not a regular file: {}",
+                path.display()
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|error| format!("cannot read compute script {}: {error}", path.display()))?;
+        let code = String::from_utf8(bytes)
+            .map_err(|_| format!("compute script is not valid UTF-8: {}", path.display()))?;
+        Ok::<_, String>((path, code))
+    })
+    .await
+    .map_err(|error| format!("compute script loader stopped: {error}"))??;
+    Ok(ComputeSource {
+        code,
+        name: path.display().to_string(),
+        input,
+    })
+}
+
 fn spawn_isolated_worker<T, F>(run: F) -> tokio::task::JoinHandle<Result<T>>
 where
     T: Send + 'static,
@@ -1333,7 +1404,7 @@ fn spawn_compute(
     options: RunOptions,
     state: SessionState,
     session_id: String,
-    code: String,
+    source: ComputeSource,
     completed: mpsc::UnboundedSender<String>,
     runtime_events: mpsc::UnboundedSender<RuntimeEvent>,
 ) {
@@ -1395,14 +1466,16 @@ fn spawn_compute(
         let direct_exec = registry.exposures.direct_exec;
         let execution_cancellation = job.cancellation.clone();
         let mut execution = spawn_isolated_worker(move |runtime| {
-            runtime.block_on(phi_js::execute_with_dispatcher(
+            runtime.block_on(phi_js::execute_with_dispatcher_source(
                 execution_host,
                 phi_js::ExecutionCapabilities {
                     specs: &execution_capabilities,
                     direct_exec,
                 },
                 core_values,
-                &code,
+                &source.code,
+                &source.name,
+                source.input.as_ref(),
                 &execution_cancellation,
                 Some(capability_tx),
                 Some(core_handler),
@@ -2602,7 +2675,8 @@ fn system_prompt(registry: &Registry) -> String {
     };
     format!(
         "You are Phi, a code-mode agent. Your tools are `compute`, `compute_poll`, and `compute_cancel`. \
-Compute code must contain JavaScript statements forming an async function body, never shell syntax. \
+Inline compute code and saved compute scripts contain JavaScript statements forming an async function \
+body, never shell syntax. \
 Keep working until the user's objective is complete. Send progress as commentary. Emit a final \
 answer only when the objective is complete or a concrete blocker requires user input. Do not \
 launch another agent harness, including Codex or Phi, through `exec` to delegate the task. \
@@ -3692,6 +3766,7 @@ export default {
             "semantic judgment, ambiguity, unexpected results, or safety boundaries",
             "ask the operator when authorization or unresolved intent requires it",
             "never shell syntax",
+            "saved compute scripts",
             "await exec",
             "Keep working until",
             "progress as commentary",
@@ -3992,6 +4067,86 @@ export default {
         assert!(parse_poll_wait(Some(&json!(MAX_POLL_WAIT_MS + 1))).is_err());
     }
 
+    #[tokio::test]
+    async fn compute_source_resolution_validates_forms_and_snapshots_files() {
+        let cwd = tempfile::tempdir().unwrap();
+        let relative = cwd.path().join("saved.js");
+        fs::write(&relative, "return {version: 1, input};").unwrap();
+        let arguments = json!({ "path": "saved.js", "input": null });
+        let source = resolve_compute_source(arguments.as_object().unwrap(), cwd.path())
+            .await
+            .unwrap();
+        assert_eq!(source.code, "return {version: 1, input};");
+        assert_eq!(source.input, Some(Value::Null));
+        assert_eq!(
+            PathBuf::from(&source.name),
+            relative.canonicalize().unwrap()
+        );
+        fs::write(&relative, "return {version: 2};").unwrap();
+        assert_eq!(source.code, "return {version: 1, input};");
+
+        let absolute_arguments = json!({ "path": relative.canonicalize().unwrap() });
+        let absolute = resolve_compute_source(absolute_arguments.as_object().unwrap(), cwd.path())
+            .await
+            .unwrap();
+        assert_eq!(absolute.code, "return {version: 2};");
+        assert_eq!(absolute.input, None);
+
+        for arguments in [
+            json!({}),
+            json!({ "code": "return 1", "path": "saved.js" }),
+            json!({ "code": 1 }),
+            json!({ "path": "" }),
+        ] {
+            assert!(
+                resolve_compute_source(arguments.as_object().unwrap(), cwd.path())
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(
+            resolve_compute_source(json!({ "path": "." }).as_object().unwrap(), cwd.path())
+                .await
+                .unwrap_err()
+                .contains("not a regular file")
+        );
+        let invalid = cwd.path().join("invalid.js");
+        fs::write(&invalid, [0xff, 0xfe]).unwrap();
+        assert!(
+            resolve_compute_source(
+                json!({ "path": "invalid.js" }).as_object().unwrap(),
+                cwd.path()
+            )
+            .await
+            .unwrap_err()
+            .contains("not valid UTF-8")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let unreadable = cwd.path().join("unreadable.js");
+            fs::write(&unreadable, "return 1;").unwrap();
+            fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+            let error = resolve_compute_source(
+                json!({ "path": "unreadable.js" }).as_object().unwrap(),
+                cwd.path(),
+            )
+            .await
+            .unwrap_err();
+            fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(error.contains("cannot read compute script"), "{error}");
+        }
+        assert!(
+            resolve_compute_source(
+                json!({ "path": "missing.js" }).as_object().unwrap(),
+                cwd.path()
+            )
+            .await
+            .unwrap_err()
+            .contains("cannot resolve compute script")
+        );
+    }
+
     #[test]
     fn retained_result_limit_accepts_below_and_at_but_rejects_above() {
         let limit = 1024;
@@ -4220,7 +4375,9 @@ export default {
     async fn compute_detaches_polls_and_cancels_with_session_scoped_jobs() {
         tokio::task::LocalSet::new().run_until(async {
             let cwd = tempfile::tempdir().unwrap();
-            let (home, host, registry) = child_test_host(cwd.path()).await;
+            let (home, host, mut registry) = child_test_host(cwd.path()).await;
+            let agent = agent_capability(&registry.agent_profiles);
+            registry.capabilities.push(agent);
             let options = RunOptions {
                 workspace: cwd.path().to_owned(),
                 config_path: home.path().join("config.js"),
@@ -4250,6 +4407,81 @@ export default {
             ).await;
             assert_eq!(terminal["status"], "completed");
             assert_eq!(terminal["result"]["value"], "isolated");
+
+            let reusable = cwd.path().join("reusable.js");
+            fs::write(
+                &reusable,
+                r#"
+const child = JSON.parse(await agent("settings", { profile: "careful custom" }));
+const capability = await fixture.read();
+const directory = (await exec({ command: "pwd" })).stdout.trim();
+return { input, child, capability, directory };
+"#,
+            )
+            .unwrap();
+            let saved = handle_compute_tool(
+                "compute", json!({
+                    "path": "reusable.js",
+                    "input": { "target": "relative" }
+                }),
+                Arc::clone(&host), &registry, &options, &state, "session-a", "tool-saved", &cancellation,
+                Arc::clone(&jobs), done.clone(), events.clone(),
+            ).await;
+            assert_eq!(saved["input"]["target"], "relative", "saved={saved}");
+            assert_eq!(saved["capability"]["value"], "isolated");
+            assert_eq!(
+                saved["directory"],
+                cwd.path().canonicalize().unwrap().display().to_string()
+            );
+            assert_eq!(saved["child"]["model"], "profile-model");
+            assert_eq!(saved["child"]["reasoning"], "high");
+            let absolute = handle_compute_tool(
+                "compute", json!({
+                    "path": reusable.canonicalize().unwrap(),
+                    "input": "absolute"
+                }),
+                Arc::clone(&host), &registry, &options, &state, "session-a", "tool-absolute", &cancellation,
+                Arc::clone(&jobs), done.clone(), events.clone(),
+            ).await;
+            assert_eq!(absolute["input"], "absolute");
+
+            let snapshot_script = cwd.path().join("snapshot.js");
+            fs::write(
+                &snapshot_script,
+                "await fixture.read({delayMs: 100}); return {version: 1, input};",
+            )
+            .unwrap();
+            let snapshot = handle_compute_tool(
+                "compute", json!({
+                    "path": "snapshot.js", "input": [1, 2], "detachAfterMs": 0
+                }),
+                Arc::clone(&host), &registry, &options, &state, "session-a", "tool-snapshot", &cancellation,
+                Arc::clone(&jobs), done.clone(), events.clone(),
+            ).await;
+            assert_eq!(snapshot["status"], "running");
+            fs::write(&snapshot_script, "return {version: 2};").unwrap();
+            let snapshot_terminal = handle_compute_tool(
+                "compute_poll", json!({ "jobId": snapshot["jobId"], "waitMs": 1000 }),
+                Arc::clone(&host), &registry, &options, &state, "session-a", "tool-snapshot-poll", &cancellation,
+                Arc::clone(&jobs), done.clone(), events.clone(),
+            ).await;
+            assert_eq!(snapshot_terminal["result"]["version"], 1);
+            assert_eq!(snapshot_terminal["result"]["input"], json!([1, 2]));
+
+            let broken_script = cwd.path().join("broken.js");
+            fs::write(&broken_script, "const broken = ;").unwrap();
+            let broken = handle_compute_tool(
+                "compute", json!({ "path": "broken.js" }),
+                Arc::clone(&host), &registry, &options, &state, "session-a", "tool-broken", &cancellation,
+                Arc::clone(&jobs), done.clone(), events.clone(),
+            ).await;
+            assert_eq!(broken["error"]["code"], "compute_failed");
+            assert!(
+                broken["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(broken_script.canonicalize().unwrap().to_str().unwrap())
+            );
 
             let before_threshold = handle_compute_tool(
                 "compute", json!({ "code": "return await fixture.read();", "detachAfterMs": 1000 }),

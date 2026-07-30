@@ -609,6 +609,32 @@ pub async fn execute_with_dispatcher(
     events: Option<mpsc::UnboundedSender<ExecutionEvent>>,
     core_handler: Option<CoreCapabilityHandler>,
 ) -> Result<Value> {
+    execute_with_dispatcher_source(
+        host,
+        capabilities,
+        core_values,
+        code,
+        "<phi:compute>",
+        None,
+        cancellation,
+        events,
+        core_handler,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_with_dispatcher_source(
+    host: Arc<PluginHost>,
+    capabilities: ExecutionCapabilities<'_>,
+    core_values: HashMap<String, Value>,
+    code: &str,
+    source_name: &str,
+    input: Option<&Value>,
+    cancellation: &CancellationToken,
+    events: Option<mpsc::UnboundedSender<ExecutionEvent>>,
+    core_handler: Option<CoreCapabilityHandler>,
+) -> Result<Value> {
     // Capability calls have a shorter lifecycle than the caller's explicit
     // cancellation token. Cancelling this child after JavaScript settles lets
     // us stop unawaited calls without classifying a successful computation as
@@ -644,14 +670,21 @@ pub async fn execute_with_dispatcher(
     });
     let _execution_watch = ExecutionWatch(Arc::clone(&done));
     let settle = format!("__phiSettle_{}", Uuid::new_v4().simple());
+    let input = match input {
+        None => "undefined".to_owned(),
+        Some(input) => {
+            let json = serde_json::to_string(input)?;
+            format!("JSON.parse({})", serde_json::to_string(&json)?)
+        }
+    };
     let source = format!(
         r#"const {settle} = globalThis.__phiInternalSettle;
 delete globalThis.__phiInternalSettle;
 globalThis.__phiResult = (async () => {{
 try {{
-const result = await (async () => {{
+const result = await (async (input) => {{
 {code}
-}})();
+}})({input});
 const validate = (value, path = "$") => {{
   if (value === null || typeof value === "string" || typeof value === "boolean") return value;
   if (typeof value === "number" && Number.isFinite(value)) return value;
@@ -675,7 +708,7 @@ return validate(result);
 }})();"#
     );
     let result = async {
-        runtime.execute_script("<phi:execute>", source)?;
+        runtime.execute_script(source_name.to_owned(), source)?;
         let evaluation = runtime.execute_script("<phi:result>", "globalThis.__phiResult")?;
         let resolve = runtime.resolve(evaluation);
         let value = runtime
@@ -1142,6 +1175,81 @@ return {{
             .await
             .is_err()
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn source_execution_exposes_json_input_and_path_diagnostics() {
+        let cwd = tempfile::tempdir().unwrap();
+        let (_state, host) = host(cwd.path()).await;
+        let capabilities = host.registry().capabilities.clone();
+        let direct_exec = host.registry().exposures.direct_exec;
+        let cancellation = CancellationToken::new();
+        for input in [
+            serde_json::json!({ "value": 1 }),
+            serde_json::json!({ "__proto__": { "remains": "data" } }),
+            serde_json::json!([1, "two"]),
+            serde_json::json!("scalar"),
+            serde_json::json!(42),
+            serde_json::json!(null),
+            serde_json::json!(true),
+        ] {
+            let result = execute_with_dispatcher_source(
+                Arc::clone(&host),
+                ExecutionCapabilities {
+                    specs: &capabilities,
+                    direct_exec,
+                },
+                HashMap::new(),
+                "return input;",
+                "/tmp/reusable-compute.js",
+                Some(&input),
+                &cancellation,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(result, input);
+        }
+        let omitted = execute_with_dispatcher_source(
+            Arc::clone(&host),
+            ExecutionCapabilities {
+                specs: &capabilities,
+                direct_exec,
+            },
+            HashMap::new(),
+            "return typeof input;",
+            "/tmp/reusable-compute.js",
+            None,
+            &cancellation,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(omitted, serde_json::json!("undefined"));
+
+        for code in ["const broken = ;", "throw new Error('runtime marker');"] {
+            let error = execute_with_dispatcher_source(
+                Arc::clone(&host),
+                ExecutionCapabilities {
+                    specs: &capabilities,
+                    direct_exec,
+                },
+                HashMap::new(),
+                code,
+                "/tmp/reusable-compute.js",
+                None,
+                &cancellation,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+            let error = format!("{error:#}");
+            assert!(error.contains("/tmp/reusable-compute.js"), "{error}");
+            assert!(error.contains(":"), "missing source location: {error}");
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
