@@ -1345,11 +1345,24 @@ async fn resolve_compute_source(
     } else {
         workspace.join(path)
     };
+    if cancellation.is_cancelled() {
+        return Err("compute script loading was cancelled".into());
+    }
     let display = path.display().to_string();
-    let loading = tokio::task::spawn_blocking(move || {
+    let loading_cancellation = cancellation.clone();
+    let mut loading = tokio::task::spawn_blocking(move || {
+        let check_cancelled = || {
+            if loading_cancellation.is_cancelled() {
+                Err("compute script loading was cancelled".to_owned())
+            } else {
+                Ok(())
+            }
+        };
+        check_cancelled()?;
         let path = path
             .canonicalize()
             .map_err(|error| format!("cannot resolve compute script {display}: {error}"))?;
+        check_cancelled()?;
         let mut file = open_compute_script(&path)
             .map_err(|error| format!("cannot read compute script {}: {error}", path.display()))?;
         let metadata = file.metadata().map_err(|error| {
@@ -1362,16 +1375,30 @@ async fn resolve_compute_source(
             ));
         }
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
-            .map_err(|error| format!("cannot read compute script {}: {error}", path.display()))?;
+        let mut chunk = [0; 64 * 1024];
+        loop {
+            check_cancelled()?;
+            let read = file.read(&mut chunk).map_err(|error| {
+                format!("cannot read compute script {}: {error}", path.display())
+            })?;
+            if read == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..read]);
+        }
+        check_cancelled()?;
         let code = String::from_utf8(bytes)
             .map_err(|_| format!("compute script is not valid UTF-8: {}", path.display()))?;
         Ok::<_, String>((path, code))
     });
     let (path, code) = tokio::select! {
         biased;
-        _ = cancellation.cancelled() => return Err("compute script loading was cancelled".into()),
-        result = loading => result
+        _ = cancellation.cancelled() => {
+            loading.abort();
+            let _ = loading.await;
+            return Err("compute script loading was cancelled".into());
+        },
+        result = &mut loading => result
             .map_err(|error| format!("compute script loader stopped: {error}"))??,
     };
     Ok(ComputeSource {
@@ -4215,6 +4242,25 @@ export default {
             .unwrap_err(),
             "compute script loading was cancelled"
         );
+        let large = cwd.path().join("large.js");
+        fs::File::create(&large)
+            .unwrap()
+            .set_len(256 * 1024 * 1024)
+            .unwrap();
+        let during_read = CancellationToken::new();
+        let cancel = during_read.clone();
+        let large_arguments = json!({ "path": "large.js" });
+        let loading = resolve_compute_source(
+            large_arguments.as_object().unwrap(),
+            cwd.path(),
+            &during_read,
+        );
+        let cancelling = async move {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            cancel.cancel();
+        };
+        let (result, ()) = tokio::join!(loading, cancelling);
+        assert_eq!(result.unwrap_err(), "compute script loading was cancelled");
     }
 
     #[test]
