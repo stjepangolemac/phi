@@ -57,6 +57,24 @@ function stream(...events) {
   return new Response(body, { status: 200 });
 }
 
+function chunkedResponse(bytes, boundaries) {
+  const chunks = [];
+  let start = 0;
+  for (const boundary of boundaries) {
+    chunks.push(bytes.slice(start, boundary));
+    start = boundary;
+  }
+  chunks.push(bytes.slice(start));
+  return new Response(
+    new ReadableStream({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(chunk);
+        controller.close();
+      },
+    }),
+  );
+}
+
 async function expectError(promise, expected) {
   try {
     await promise;
@@ -93,6 +111,65 @@ Deno.test("readSse accepts an unterminated final frame", async () => {
     { status: 200 },
   );
   await readSse(response, () => {});
+});
+
+Deno.test("readSse handles every split CRLF across a response", async () => {
+  const expected = [
+    { type: "response.created", response: {} },
+    { type: "response.output_text.delta", delta: "split🙂delta" },
+    { type: "response.completed", response: {} },
+  ];
+  const encoded = new TextEncoder().encode(
+    expected.map((event) => `data: ${JSON.stringify(event)}\r\n\r\n`).join(""),
+  );
+  for (let index = 0; index + 1 < encoded.length; index++) {
+    if (encoded[index] !== 13 || encoded[index + 1] !== 10) continue;
+    const observed = [];
+    await readSse(
+      chunkedResponse(encoded, [index + 1]),
+      (event) => observed.push(event),
+    );
+    if (JSON.stringify(observed) !== JSON.stringify(expected)) {
+      throw new Error(
+        `CRLF split at ${index} corrupted ${JSON.stringify(observed)}`,
+      );
+    }
+  }
+});
+
+Deno.test("readSse handles arbitrary chunks, mixed delimiters, and trailing CR", async () => {
+  const expected = [
+    { type: "response.created", response: {} },
+    { type: "response.output_text.delta", delta: "mixed🙂delta" },
+    { type: "response.completed", response: {} },
+  ];
+  const text = [
+    `data: ${JSON.stringify(expected[0])}\r\n\r\n`,
+    `data: ${JSON.stringify(expected[1])}\n\n`,
+    `data: ${JSON.stringify(expected[2])}\r`,
+  ].join("");
+  const encoded = new TextEncoder().encode(text);
+  const observed = [];
+  await readSse(
+    chunkedResponse(
+      encoded,
+      Array.from({ length: encoded.length - 1 }, (_, i) => i + 1),
+    ),
+    (event) => observed.push(event),
+  );
+  if (JSON.stringify(observed) !== JSON.stringify(expected)) {
+    throw new Error(`mixed delimiters corrupted ${JSON.stringify(observed)}`);
+  }
+});
+
+Deno.test("readSse classifies malformed event data for stream retry", async () => {
+  const failure = await expectError(
+    readSse(new Response("data: {not-json}\r\n\r\n"), () => {}),
+    "stream disconnected",
+  );
+  if (failure.retryKind !== "stream" || failure.name !== "ResponsesBodyError") {
+    throw new Error(`malformed event was not a stream failure: ${failure}`);
+  }
 });
 
 Deno.test("readSse rejects a premature close", async () => {

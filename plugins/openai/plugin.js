@@ -266,22 +266,56 @@ export async function readSse(response, onEvent) {
   }
   if (!response.body) throw new Error("OpenAI Responses stream has no body");
   const decoder = new TextDecoder();
-  let buffered = "";
+  let line = "";
+  let frame = [];
+  let trailingCr = false;
   let completed = false;
-  const dispatch = (frame) => {
-    const data = frame
-      .split("\n")
-      .filter((line) => line.startsWith("data:"))
-      .map((line) => line.slice(5).trimStart())
+  const dispatch = (lines) => {
+    const data = lines
+      .filter((line) => line === "data" || line.startsWith("data:"))
+      .map((line) => {
+        const value = line === "data" ? "" : line.slice(5);
+        return value.startsWith(" ") ? value.slice(1) : value;
+      })
       .join("\n");
     if (!data || data === "[DONE]") return;
-    const event = JSON.parse(data);
+    let event;
+    try {
+      event = JSON.parse(data);
+    } catch (error) {
+      throw new ResponsesBodyError(error);
+    }
     const failure = responseFailure(event);
     if (failure) {
       throw new ResponsesStreamError(event.type, failure);
     }
     if (event.type === "response.completed") completed = true;
     onEvent(event);
+  };
+  const finishLine = () => {
+    if (line === "") {
+      if (frame.length > 0) dispatch(frame);
+      frame = [];
+    } else {
+      frame.push(line);
+    }
+    line = "";
+  };
+  const accept = (text) => {
+    for (const character of text) {
+      if (trailingCr) {
+        trailingCr = false;
+        finishLine();
+        if (character === "\n") continue;
+      }
+      if (character === "\r") {
+        trailingCr = true;
+      } else if (character === "\n") {
+        finishLine();
+      } else {
+        line += character;
+      }
+    }
   };
   const reader = response.body.getReader();
   while (true) {
@@ -293,21 +327,15 @@ export async function readSse(response, onEvent) {
       throw new ResponsesBodyError(error);
     }
     if (result.done) break;
-    const chunk = result.value;
-    buffered += decoder.decode(chunk, { stream: true }).replaceAll(
-      "\r\n",
-      "\n",
-    );
-    while (true) {
-      const boundary = buffered.indexOf("\n\n");
-      if (boundary < 0) break;
-      const frame = buffered.slice(0, boundary);
-      buffered = buffered.slice(boundary + 2);
-      dispatch(frame);
-    }
+    accept(decoder.decode(result.value, { stream: true }));
   }
-  buffered += decoder.decode().replaceAll("\r\n", "\n");
-  if (buffered.trim()) dispatch(buffered);
+  accept(decoder.decode());
+  if (trailingCr) {
+    trailingCr = false;
+    finishLine();
+  }
+  if (line !== "") frame.push(line);
+  if (frame.length > 0) dispatch(frame);
   if (!completed) throw new PrematureResponseError();
 }
 

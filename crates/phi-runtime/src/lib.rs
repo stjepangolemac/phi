@@ -735,14 +735,47 @@ async fn run(
     options: RunOptions,
     initial_messages: Vec<String>,
     events: &mpsc::UnboundedSender<RuntimeEvent>,
+    steering: mpsc::UnboundedReceiver<Vec<String>>,
+    cancellation: &CancellationToken,
+) -> Result<()> {
+    let session_cancellation = cancellation.child_token();
+    let jobs = Arc::new(Mutex::new(HashMap::new()));
+    let result = run_inner(
+        options,
+        initial_messages,
+        events,
+        steering,
+        &session_cancellation,
+        Arc::clone(&jobs),
+    )
+    .await;
+    finish_session(result, session_cancellation, jobs).await
+}
+
+async fn finish_session(
+    result: Result<()>,
+    session_cancellation: CancellationToken,
+    jobs: Arc<Mutex<HashMap<String, Arc<ComputeJob>>>>,
+) -> Result<()> {
+    session_cancellation.cancel();
+    let jobs = jobs.lock().await.values().cloned().collect::<Vec<_>>();
+    for job in jobs {
+        wait_for_job(&job, None).await;
+    }
+    result
+}
+
+async fn run_inner(
+    options: RunOptions,
+    initial_messages: Vec<String>,
+    events: &mpsc::UnboundedSender<RuntimeEvent>,
     mut steering: mpsc::UnboundedReceiver<Vec<String>>,
     cancellation: &CancellationToken,
+    jobs: Arc<Mutex<HashMap<String, Arc<ComputeJob>>>>,
 ) -> Result<()> {
     let home = home_for_config(&options.config_path)?;
     initialize_at(&home)?;
     let (host, mut registry) = plugin_host(&options).await?;
-    let jobs: HashMap<String, Arc<ComputeJob>> = HashMap::new();
-    let jobs = Arc::new(Mutex::new(jobs));
     let (compute_done_tx, mut compute_done_rx) = mpsc::unbounded_channel::<String>();
     let mut detached_jobs = HashSet::new();
     if let Some(name) = registry
@@ -3914,6 +3947,90 @@ export default {
                         "marker created after terminal: {terminal}; elapsed={:?}",
                         started.elapsed()
                     );
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn top_level_exits_wait_for_detached_process_tree_cleanup() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for provider_failure in [true, false] {
+                    let cwd = tempfile::tempdir().unwrap();
+                    let marker = cwd.path().join("late-session.txt");
+                    let (home, host, registry) = child_test_host(cwd.path()).await;
+                    let options = RunOptions {
+                        workspace: cwd.path().to_owned(),
+                        config_path: home.path().join("config.js"),
+                        session_id: None,
+                        output_schema: None,
+                        observability: None,
+                    };
+                    let state = SessionState {
+                        messages: Vec::new(),
+                        model: "test-model".into(),
+                        reasoning: "low".into(),
+                        service_tier: "default".into(),
+                        compactions: 0,
+                    };
+                    let session_cancellation = CancellationToken::new();
+                    let jobs = Arc::new(Mutex::new(HashMap::new()));
+                    let command = format!(
+                        "sh -c 'trap \"sleep 1; touch {}; exit\" TERM; sleep 1; touch {}' & wait",
+                        marker.display(),
+                        marker.display()
+                    );
+                    let code = format!(
+                        "exec({{command: {}}}); while (true) {{}}",
+                        serde_json::to_string(&command).unwrap()
+                    );
+                    let detached = handle_compute_tool(
+                        "compute",
+                        json!({ "code": code, "detachAfterMs": 0 }),
+                        host,
+                        &registry,
+                        &options,
+                        &state,
+                        "top-level-session",
+                        "top-level-tool",
+                        &session_cancellation,
+                        Arc::clone(&jobs),
+                        mpsc::unbounded_channel().0,
+                        mpsc::unbounded_channel().0,
+                    )
+                    .await;
+                    assert_eq!(detached["status"], "running");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+
+                    let original = if provider_failure {
+                        Err(anyhow::anyhow!("original provider failure"))
+                    } else {
+                        // A closed steering channel is a successful top-level exit.
+                        Ok(())
+                    };
+                    let started = Instant::now();
+                    let result = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        finish_session(original, session_cancellation, Arc::clone(&jobs)),
+                    )
+                    .await
+                    .expect("session cleanup hung");
+                    if provider_failure {
+                        assert_eq!(
+                            format!("{:#}", result.unwrap_err()),
+                            "original provider failure"
+                        );
+                    } else {
+                        result.unwrap();
+                    }
+                    assert!(started.elapsed() >= Duration::from_millis(250));
+                    let job = jobs.lock().await.values().next().unwrap().clone();
+                    let terminal = job_snapshot(&job, None).await;
+                    assert_eq!(terminal["status"], "cancelled");
+                    assert_eq!(terminal["capabilityCounts"]["running"], 0);
+                    tokio::time::sleep(Duration::from_millis(900)).await;
+                    assert!(!marker.exists(), "delayed process marker was created");
                 }
             })
             .await;
