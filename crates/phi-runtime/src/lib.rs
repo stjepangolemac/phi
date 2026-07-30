@@ -2492,7 +2492,12 @@ Use the frozen global APIs below for every external action. For example, call \
 `await web.search({{query: \"...\"}})` for web search or \
 `await exec({{command: \"...\"}})` when JavaScript needs to run a shell command. \
 Imports and ambient runtime APIs are unavailable. Use Promise.all for independent calls. \
-Keep raw intermediate data inside the script and return only compact JSON-compatible results.\n\n\
+Use model inference for uncertainty and judgment. Turn resolved uncertainty into explicit criteria \
+for code, then keep deterministically implied continuation—gathering, transformation, authorized \
+action, verification, and raw intermediates—in one compute script when practical. Return to the \
+model with compact evidence when semantic judgment, ambiguity, unexpected results, or safety \
+boundaries require inference; ask the operator when authorization or unresolved intent requires \
+it. Return only compact JSON-compatible results.\n\n\
 Available APIs:\n{capabilities}{plugin_instructions}"
     )
 }
@@ -3388,6 +3393,12 @@ export default {
             "Fails when absent.",
             "Promise.all",
             "JSON-compatible",
+            "model inference for uncertainty and judgment",
+            "resolved uncertainty into explicit criteria",
+            "deterministically implied continuation",
+            "authorized action, verification, and raw intermediates",
+            "semantic judgment, ambiguity, unexpected results, or safety boundaries",
+            "ask the operator when authorization or unresolved intent requires it",
             "never shell syntax",
             "await exec",
             "Keep working until",

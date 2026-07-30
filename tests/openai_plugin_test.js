@@ -48,6 +48,32 @@ Deno.test("provider exposes exactly the compute lifecycle tools", () => {
   if (poll.parameters.properties.waitMs.maximum !== 30000) {
     throw new Error("compute_poll wait must be bounded at 30000ms");
   }
+  const compute = tools.find((tool) => tool.name === "compute");
+  for (
+    const expected of [
+      "orchestration JavaScript in a fresh isolate",
+      "sequence, branch, iterate, transform, verify",
+      "parallelize independent capability calls",
+      "compact JSON",
+    ]
+  ) {
+    if (!compute.description.includes(expected)) {
+      throw new Error("compute description missing " + expected);
+    }
+  }
+  for (
+    const expected of [
+      "Async function body",
+      "deterministically implied work and raw intermediates",
+      "Promise.all",
+      "never shell syntax",
+      "direct exec",
+    ]
+  ) {
+    if (!compute.parameters.properties.code.description.includes(expected)) {
+      throw new Error("code description missing " + expected);
+    }
+  }
 });
 
 function stream(...events) {

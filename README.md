@@ -1,6 +1,8 @@
 # Phi
 
-Phi is a JavaScript code-mode agent harness. The model sees three computation lifecycle tools:
+Phi is a JavaScript code-mode agent harness built around one idea: **use model inference for judgment and code for deterministic work**. The model resolves ambiguity into sufficiently explicit intent and criteria; JavaScript composes capabilities to carry that intent through to a verified result.
+
+The model sees three computation lifecycle tools:
 
 ```js
 compute({ code: "return await files.read({ path: 'README.md' });" })
@@ -8,9 +10,20 @@ compute_poll({ jobId: "compute-...", waitMs: 5000 })
 compute_cancel({ jobId: "compute-..." })
 ```
 
-Each call runs as an async JavaScript function body in a fresh embedded V8 isolate powered by `deno_core`. The isolate has modern JavaScript and promises, but no imports, filesystem, network, subprocess, environment, or other ambient runtime APIs. It receives only the frozen namespaced APIs registered by the active plugins. Intermediate data stays in the isolate and only a JSON-compatible result returns to the model. Serialized results are limited to 64 KiB; oversized results become small structured errors before Phi persists them.
+Each call runs as an async JavaScript function body in a fresh embedded V8 isolate powered by `deno_core`. The isolate has modern JavaScript and promises, but no imports, filesystem, network, subprocess, environment, or other ambient runtime APIs. It receives only frozen capability globals, usually namespace objects such as `files` and `search`, registered by the active plugins. Intermediate data stays in the isolate and only a JSON-compatible result returns to the model. Serialized results are limited to 64 KiB; oversized results become small structured errors before Phi persists them.
 
 Rust owns the CLI, TUI, isolate lifecycle, cancellation, sessions, and durable events. One long-lived trusted `deno -A` process loads all JavaScript plugins and performs provider, filesystem, search, patch, process, and other capability work over versioned JSONL RPC.
+
+## Design ethos
+
+- **Reason at uncertainty boundaries.** Use inference for interpretation, semantic judgment, synthesis, planning, and other choices whose rules are not yet explicit. Inference does not guarantee certainty; it makes intent and criteria sufficiently explicit to continue safely.
+- **Codify resolved intent.** Once the objective and criteria are clear enough, express repeatable continuation as JavaScript rather than spending more inference on mechanical steps.
+- **Compose capabilities through code.** Capabilities provide external access and enforcement. JavaScript provides sequencing, branching, iteration, parallelism, transformation, validation, mutation, and verification.
+- **Keep data near computation.** Keep raw machine-readable intermediates inside the isolate and cross the model boundary only with compact evidence that needs judgment or communication.
+- **Optimize for completed outcomes.** Prefer the shortest safe path from operator intent to a verified result over a transcript of isolated capability calls.
+- **Preserve judgment, authorization, and safety.** Return to the model or operator when interpretation, permission, or material uncertainty remains instead of forcing a brittle deterministic rule.
+
+This ethos is also a design lens. A feature should help inference resolve genuine uncertainty, help code execute resolved intent more safely, or supply external access, persistence, enforcement, trust boundaries, or runtime guarantees that isolate JavaScript cannot provide. Avoid specialized workflow abstractions JavaScript already expresses adequately, especially when they move deterministic data processing back across the model boundary.
 
 ## Install
 
@@ -136,6 +149,26 @@ The model-facing `compute({ code, detachAfterMs? })` input is always JavaScript,
 `compute_poll({ jobId, waitMs?, output? })` checks immediately by default; positive `waitMs` waits at most 30 seconds and larger values are rejected. Normal polls return compact status and at most 64 recent capability invocation records without output, plus total/running counts and an omission count. To inspect one invocation, pass `output: { capabilityId, bytes? }`; `bytes` defaults to 4096, must be positive, and is capped below the 64 KiB tool-result boundary. Each invocation retains at most 64 KiB total across stdout and stderr as a rolling UTF-8-safe tail. Output snapshots report whether older data was overwritten and whether the byte selection omitted retained data. Polling has no cursor and is intentionally lossy. Terminal results are bounded against the complete poll envelope, so every retained terminal representation remains retrievable.
 
 `compute_cancel({ jobId })` deterministically returns the terminal computation state after propagating cancellation through the isolate and active plugin, child-provider, agent, and shell work. Completed jobs retain only their bounded serialized result or stable error; completed V8 isolates are released.
+
+### Programmable orchestration
+
+Treat `compute` as a JavaScript orchestration environment, not as a wrapper around one capability call. Spend inference where uncertainty or judgment remains. Once inference turns ambiguity into explicit criteria, keep the deterministically implied continuation in one script when practical: gather state, normalize it, select by explicit rules, perform already-authorized actions, verify the result, and return a compact summary. Scripts can sequence dependent calls, branch, iterate, transform data, and use `Promise.all` for independent calls.
+
+For example, non-destructively read several files in parallel, filter their lines with deterministic criteria, and return only matches:
+
+```js
+const paths = ["README.md", "Cargo.toml"];
+const filesByPath = await Promise.all(paths.map((path) => files.read({ path })));
+return filesByPath.flatMap(({ path, content }) =>
+  content.split("\n").flatMap((line, index) =>
+    line.includes("Phi") ? [{ path, line: index + 1, text: line.trim() }] : []
+  )
+);
+```
+
+Avoid a fragmented cleanup that lists branches, returns them to the model, checks merge status in another call, mechanically filters in the model, deletes in another call, and verifies in yet another. After the model establishes explicit merged-status and keep/delete criteria and the operator authorizes deletion, prefer one script that discovers current and protected branches; checks every candidate's eligibility; excludes ambiguous, failed, current, and protected candidates; handles capability and command failures; deletes only eligible branches; verifies final state; and returns compact `deleted`, `skipped`, and `failed` summaries.
+
+Mutation still requires a clear authorization boundary. Inspect non-destructively first; validate targets and preconditions; sequence dependent mutations conservatively; stop on ambiguity, failed preconditions, unexpected results, or safety boundaries; and verify postconditions when practical. Return to the model or operator whenever semantic judgment or authorization is still required. Additional computations are appropriate at those genuine boundaries—the number of calls is not itself the goal.
 
 The provider message phase controls turn completion. Commentary remains progress output and Phi continues the provider loop. Only an explicit final-answer message finishes the turn. The model contract reserves final answers for completed objectives or concrete blockers that require user input. It also prohibits delegating work by launching another agent harness through `exec`.
 

@@ -47,7 +47,48 @@ async fn main() -> Result<()> {
     let startup_ms = started.elapsed().as_secs_f64() * 1_000.0;
     let registry = host.registry().clone();
     let direct_schema = serde_json::to_vec(&registry.capabilities)?.len();
-    let compute_schema = br#"{"name":"compute","description":"Run a JavaScript async function body.","parameters":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}}"#.len();
+    let lifecycle_schema = serde_json::to_vec(&json!([
+        {
+            "type": "function", "name": "compute",
+            "description": "Run orchestration JavaScript in a fresh isolate: sequence, branch, iterate, transform, verify, and parallelize independent capability calls. Return compact JSON. Set detachAfterMs to detach caller waiting without stopping the computation.",
+            "strict": false,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "code": { "type": "string", "description": "Async function body. Keep deterministically implied work and raw intermediates in code; use Promise.all for independent calls. JavaScript only, never shell syntax; use direct exec({command, stdin?}) for shell commands." },
+                    "detachAfterMs": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["code"], "additionalProperties": false
+            }
+        },
+        {
+            "type": "function", "name": "compute_poll",
+            "description": "Inspect a computation, optionally wait, or request a bounded output tail for one capability invocation. Default wait is 0ms and default output bytes is 4096.",
+            "strict": false,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "jobId": { "type": "string" },
+                    "waitMs": { "type": "integer", "minimum": 0, "maximum": 30000 },
+                    "output": {
+                        "type": "object",
+                        "properties": { "capabilityId": { "type": "string" }, "bytes": { "type": "integer", "minimum": 1 } },
+                        "required": ["capabilityId"], "additionalProperties": false
+                    }
+                },
+                "required": ["jobId"], "additionalProperties": false
+            }
+        },
+        {
+            "type": "function", "name": "compute_cancel",
+            "description": "Cancel a running computation and its active capability work.",
+            "strict": true,
+            "parameters": {
+                "type": "object", "properties": { "jobId": { "type": "string" } },
+                "required": ["jobId"], "additionalProperties": false
+            }
+        }
+    ]))?.len();
     let path = cwd.join("README.md").display().to_string();
 
     let direct_atomic_started = Instant::now();
@@ -102,7 +143,7 @@ async fn main() -> Result<()> {
         },
         "promptSchemaTokensEstimated": {
             "directCapabilities": tokens(direct_schema),
-            "codeModeCompute": tokens(compute_schema)
+            "codeModeLifecycle": tokens(lifecycle_schema)
         },
         "atomic": {
             "direct": {
@@ -115,7 +156,7 @@ async fn main() -> Result<()> {
                 "completionRate": 1.0,
                 "retries": 0,
                 "latencyMs": code_atomic_ms,
-                "totalContextTokensEstimated": tokens(compute_schema + code_atomic.len() + serde_json::to_vec(&isolated_atomic)?.len())
+                "totalContextTokensEstimated": tokens(lifecycle_schema + code_atomic.len() + serde_json::to_vec(&isolated_atomic)?.len())
             }
         },
         "fanout": {
@@ -130,7 +171,7 @@ async fn main() -> Result<()> {
                 "completionRate": 1.0,
                 "retries": 0,
                 "latencyMs": code_fanout_ms,
-                "totalContextTokensEstimated": tokens(compute_schema + code_fanout.len() + serde_json::to_vec(&isolated_fanout)?.len())
+                "totalContextTokensEstimated": tokens(lifecycle_schema + code_fanout.len() + serde_json::to_vec(&isolated_fanout)?.len())
             }
         },
         "notes": [

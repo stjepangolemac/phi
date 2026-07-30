@@ -371,7 +371,7 @@ export function computeTools() {
       type: "function",
       name: "compute",
       description:
-        "Run JavaScript in a fresh isolate. Use direct exec({command, stdin?}) for shell commands. Set detachAfterMs to detach caller waiting without stopping the computation.",
+        "Run orchestration JavaScript in a fresh isolate: sequence, branch, iterate, transform, verify, and parallelize independent capability calls. Return compact JSON. Set detachAfterMs to detach caller waiting without stopping the computation.",
       strict: false,
       parameters: {
         type: "object",
@@ -379,7 +379,7 @@ export function computeTools() {
           code: {
             type: "string",
             description:
-              "JavaScript statements forming an async function body.",
+              "Async function body. Keep deterministically implied work and raw intermediates in code; use Promise.all for independent calls. JavaScript only, never shell syntax; use direct exec({command, stdin?}) for shell commands.",
           },
           detachAfterMs: integer,
         },
