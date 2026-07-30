@@ -513,8 +513,12 @@ export async function retryResponsesRequest(
   let requestRetries = 0;
   let streamRetries = 0;
   while (true) {
+    const attemptEvents = [];
+    const attemptEmit = (name, value) => attemptEvents.push([name, value]);
     try {
-      return await run();
+      const result = await run(attemptEmit);
+      for (const [name, value] of attemptEvents) emit?.(name, value);
+      return result;
     } catch (error) {
       if (signal.aborted) throw error;
       const kind = error.retryKind;
@@ -544,7 +548,7 @@ export async function retryResponsesRequest(
 
 async function responsesRequest(body, context) {
   return await retryResponsesRequest(
-    () => responsesRequestOnce(body, context),
+    (emit) => responsesRequestOnce(body, { ...context, emit }),
     context,
   );
 }

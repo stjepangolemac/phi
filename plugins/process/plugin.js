@@ -21,13 +21,25 @@ async function drain(stream, field, result, emit) {
   }
 }
 
-const bundledProcessPlugins = new WeakSet();
-const weakSetAdd = WeakSet.prototype.add;
-const weakSetHas = WeakSet.prototype.has;
+const bundledProcessPlugins = new WeakMap();
+const weakMapGet = WeakMap.prototype.get;
+const weakMapSet = WeakMap.prototype.set;
 const reflectApply = Reflect.apply;
+const objectFreeze = Object.freeze;
+const objectIsFrozen = Object.isFrozen;
 
 export function isBundledProcessPlugin(plugin) {
-  return reflectApply(weakSetHas, bundledProcessPlugins, [plugin]);
+  const provenance = reflectApply(weakMapGet, bundledProcessPlugins, [plugin]);
+  return provenance !== undefined &&
+    plugin.name === "process" &&
+    plugin.capabilities === provenance.capabilities &&
+    plugin.capabilities.length === 1 &&
+    plugin.capabilities[0] === provenance.capability &&
+    provenance.capability.name === "process.exec" &&
+    provenance.capability.run === provenance.run &&
+    reflectApply(objectIsFrozen, Object, [provenance.capability]) &&
+    reflectApply(objectIsFrozen, Object, [provenance.capabilities]) &&
+    reflectApply(objectIsFrozen, Object, [plugin]);
 }
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -155,28 +167,37 @@ export async function execute(command, stdin, context) {
 }
 
 export default function processPlugin() {
-  const plugin = {
-    name: "process",
-    capabilities: [{
-      // Namespaced only in the internal registry; bootstrap exposes exec().
-      name: "process.exec",
-      signature: "exec({ command, stdin?, label? })",
-      description:
-        "Run a shell command to completion. Optional label is local observability metadata.",
-      returns: "{ success, exitCode, stdout, stderr }.",
-      errors:
-        "Fails when arguments are invalid, the shell cannot start, or the computation is cancelled.",
-      async run({ command, stdin, label: _label }, context) {
-        if (typeof command !== "string" || command.length === 0) {
-          throw new Error("command must be a non-empty string");
-        }
-        if (stdin !== undefined && typeof stdin !== "string") {
-          throw new Error("stdin must be a string");
-        }
-        return await execute(command, stdin, context);
-      },
-    }],
+  const capability = {
+    // Namespaced only in the internal registry; bootstrap exposes exec().
+    name: "process.exec",
+    signature: "exec({ command, stdin?, label? })",
+    description:
+      "Run a shell command to completion. Optional label is local observability metadata.",
+    returns: "{ success, exitCode, stdout, stderr }.",
+    errors:
+      "Fails when arguments are invalid, the shell cannot start, or the computation is cancelled.",
+    async run({ command, stdin, label: _label }, context) {
+      if (typeof command !== "string" || command.length === 0) {
+        throw new Error("command must be a non-empty string");
+      }
+      if (stdin !== undefined && typeof stdin !== "string") {
+        throw new Error("stdin must be a string");
+      }
+      return await execute(command, stdin, context);
+    },
   };
-  reflectApply(weakSetAdd, bundledProcessPlugins, [plugin]);
+  const run = capability.run;
+  reflectApply(objectFreeze, Object, [capability]);
+  const capabilities = reflectApply(objectFreeze, Object, [[capability]]);
+  const plugin = reflectApply(objectFreeze, Object, [{
+    name: "process",
+    capabilities,
+  }]);
+  const provenance = reflectApply(objectFreeze, Object, [{
+    capabilities,
+    capability,
+    run,
+  }]);
+  reflectApply(weakMapSet, bundledProcessPlugins, [plugin, provenance]);
   return plugin;
 }

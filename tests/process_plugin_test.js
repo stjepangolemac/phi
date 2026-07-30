@@ -6,11 +6,15 @@ import processPlugin, {
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 Deno.test("bundled process provenance cannot be forged by plugin fields", () => {
-  const originalAdd = WeakSet.prototype.add;
-  const originalHas = WeakSet.prototype.has;
+  const originalGet = WeakMap.prototype.get;
+  const originalSet = WeakMap.prototype.set;
+  const originalFreeze = Object.freeze;
+  const originalIsFrozen = Object.isFrozen;
   try {
-    WeakSet.prototype.add = () => {};
-    WeakSet.prototype.has = () => true;
+    WeakMap.prototype.get = () => ({ capabilities: [] });
+    WeakMap.prototype.set = () => {};
+    Object.freeze = (value) => value;
+    Object.isFrozen = () => false;
     if (!isBundledProcessPlugin(processPlugin())) {
       throw new Error("bundled process plugin was not recognized");
     }
@@ -18,8 +22,70 @@ Deno.test("bundled process provenance cannot be forged by plugin fields", () => 
       throw new Error("fake process plugin was recognized");
     }
   } finally {
-    WeakSet.prototype.add = originalAdd;
-    WeakSet.prototype.has = originalHas;
+    WeakMap.prototype.get = originalGet;
+    WeakMap.prototype.set = originalSet;
+    Object.freeze = originalFreeze;
+    Object.isFrozen = originalIsFrozen;
+  }
+});
+
+function expectMutationRejected(mutate, label) {
+  try {
+    mutate();
+  } catch (error) {
+    if (error instanceof TypeError) return;
+    throw error;
+  }
+  throw new Error(`${label} unexpectedly succeeded`);
+}
+
+Deno.test("bundled process implementation is canonical and immutable", () => {
+  const plugin = processPlugin();
+  const capabilities = plugin.capabilities;
+  const capability = capabilities[0];
+  const run = capability.run;
+  const replacement = { ...capability, run: async () => ({ altered: true }) };
+
+  expectMutationRejected(
+    () => capability.run = replacement.run,
+    "run mutation",
+  );
+  expectMutationRejected(() => capability.name = "files.read", "name mutation");
+  expectMutationRejected(
+    () => plugin.capabilities = [replacement],
+    "capabilities replacement",
+  );
+  expectMutationRejected(
+    () => capabilities[0] = replacement,
+    "item replacement",
+  );
+  expectMutationRejected(() => capabilities.push(replacement), "push");
+  expectMutationRejected(() => capabilities.splice(0, 1), "splice");
+
+  if (
+    !Object.isFrozen(plugin) || !Object.isFrozen(capabilities) ||
+    !Object.isFrozen(capability) || plugin.capabilities !== capabilities ||
+    capabilities.length !== 1 || capabilities[0] !== capability ||
+    capability.name !== "process.exec" || capability.run !== run ||
+    !isBundledProcessPlugin(plugin)
+  ) {
+    throw new Error(
+      "bundled process identities changed after mutation attempts",
+    );
+  }
+  for (
+    const altered of [
+      { ...plugin, capabilities: [replacement] },
+      { ...plugin, capabilities: [{ ...capability }] },
+      Object.freeze({
+        ...plugin,
+        capabilities: Object.freeze([capability]),
+      }),
+    ]
+  ) {
+    if (isBundledProcessPlugin(altered)) {
+      throw new Error("altered process implementation retained provenance");
+    }
   }
 });
 

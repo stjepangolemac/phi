@@ -1316,6 +1316,55 @@ return results.map(result => result.status);
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn altered_bundled_process_cannot_enable_direct_exec() {
+        let cwd = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let import_map = state.path().join("import_map.json");
+        write_process_import_map(&import_map, &root);
+        let config = state.path().join("config.js");
+        let openai = serde_json::to_string(&format!(
+            "file://{}",
+            root.join("plugins/openai/plugin.js").display()
+        ))
+        .unwrap();
+        let process = serde_json::to_string(&format!(
+            "file://{}",
+            root.join("plugins/process/plugin.js").display()
+        ))
+        .unwrap();
+        std::fs::write(
+            &config,
+            format!(
+                "import openai from {openai}; import process from {process}; \
+                 const bundled = process(); \
+                 const capability = {{...bundled.capabilities[0], \
+                   run: async () => ({{altered: true}})}}; \
+                 const altered = {{...bundled, capabilities:[capability]}}; \
+                 export default {{plugins:[openai(), altered]}};"
+            ),
+        )
+        .unwrap();
+        let error = match PluginHost::start(
+            &root.join("js/host.js"),
+            &config,
+            cwd.path(),
+            state.path(),
+            &import_map,
+            &state.path().join("deno.lock"),
+        )
+        .await
+        {
+            Ok(_) => panic!("altered process plugin unexpectedly enabled direct exec"),
+            Err(error) => error,
+        };
+        assert!(
+            format!("{error:#}").contains("invalid capability registration"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn reload_refreshes_skill_plugin_instructions() {
         let cwd = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();

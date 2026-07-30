@@ -302,38 +302,111 @@ Deno.test("request retry returns the final error after exhaustion", async () => 
   if (attempts !== 5) throw new Error(`expected 5 attempts, got ${attempts}`);
 });
 
-Deno.test("stream retry continues after output deltas", async () => {
-  const emitted = [];
+Deno.test("stream retry publishes only the successful attempt's deltas", async () => {
+  const observed = [];
   let attempts = 0;
-  const result = await retryResponsesRequest(async () => {
+  const result = await retryResponsesRequest(async (emit) => {
     attempts += 1;
+    const accumulator = responseAccumulator(emit);
     if (attempts === 1) {
-      await readSse(
-        stream(
-          { type: "response.output_text.delta", delta: "partial" },
-          {
-            type: "response.failed",
-            response: {
-              error: { code: "service_unavailable_error", message: "retry" },
+      const body = new ReadableStream({
+        start(controller) {
+          const events = [
+            {
+              type: "response.output_item.added",
+              item: {
+                type: "message",
+                id: "failed-commentary",
+                phase: "commentary",
+              },
             },
-          },
-        ),
-        (event) => {
-          if (event.type === "response.output_text.delta") {
-            emitted.push(event.delta);
-          }
+            {
+              type: "response.output_text.delta",
+              item_id: "failed-commentary",
+              delta: "failed commentary",
+            },
+            {
+              type: "response.reasoning_summary_text.delta",
+              delta: "failed reasoning",
+            },
+            { type: "response.output_text.delta", delta: "failed model" },
+          ];
+          controller.enqueue(new TextEncoder().encode(
+            events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(
+              "",
+            ),
+          ));
+          controller.error(new TypeError("connection reset"));
         },
-      );
+      });
+      await readSse(new Response(body), (event) => accumulator.accept(event));
     }
-    return "done";
+    await readSse(
+      stream(
+        {
+          type: "response.output_item.added",
+          item: { type: "message", id: "commentary", phase: "commentary" },
+        },
+        {
+          type: "response.output_text.delta",
+          item_id: "commentary",
+          delta: "successful commentary",
+        },
+        {
+          type: "response.reasoning_summary_text.delta",
+          delta: "successful reasoning",
+        },
+        { type: "response.output_text.delta", delta: "successful model" },
+        {
+          type: "response.output_item.done",
+          item: {
+            type: "message",
+            id: "final",
+            phase: "final_answer",
+            content: [{ type: "output_text", text: "successful model" }],
+          },
+        },
+        {
+          type: "response.output_item.done",
+          item: {
+            type: "function_call",
+            call_id: "call-success",
+            name: "compute",
+            arguments: "{}",
+          },
+        },
+        {
+          type: "response.completed",
+          response: { usage: { output_tokens: 3 } },
+        },
+      ),
+      (event) => accumulator.accept(event),
+    );
+    return accumulator.result();
   }, {
     signal: new AbortController().signal,
+    emit: (name, value) => observed.push([name, value]),
     sleep: () => {},
   });
-  if (result !== "done" || attempts !== 2 || emitted.join("") !== "partial") {
-    throw new Error(
-      `unexpected result=${result} attempts=${attempts} emitted=${emitted}`,
-    );
+  const deltas = observed.filter(([name]) =>
+    ["commentary_started", "commentary_delta", "reasoning_delta", "model_delta"]
+      .includes(name)
+  );
+  const expected = [
+    ["commentary_started", true],
+    ["commentary_delta", "successful commentary"],
+    ["reasoning_delta", "successful reasoning"],
+    ["model_delta", "successful model"],
+  ];
+  if (JSON.stringify(deltas) !== JSON.stringify(expected)) {
+    throw new Error(`unexpected committed deltas: ${JSON.stringify(deltas)}`);
+  }
+  if (
+    attempts !== 2 || result.output !== "successful model" ||
+    result.toolCalls.length !== 1 ||
+    result.toolCalls[0].callId !== "call-success" || !result.turnComplete
+  ) {
+    throw new Error(`unexpected committed result: ${JSON.stringify(result)}`);
   }
 });
 
