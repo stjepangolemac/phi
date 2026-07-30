@@ -1,6 +1,7 @@
 const RESPONSES_URL = "https://chatgpt.com/backend-api/codex/responses";
 const REFRESH_URL = "https://auth.openai.com/oauth/token";
 const CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
+const CODEX_VERSION = "0.146.0";
 const REQUEST_MAX_RETRIES = 4;
 const STREAM_MAX_RETRIES = 5;
 const RETRY_BASE_DELAY_MS = 200;
@@ -438,6 +439,17 @@ export function responseAccumulator(emit) {
   };
 }
 
+export function responsesHeaders(auth) {
+  return {
+    authorization: `Bearer ${auth.accessToken}`,
+    "chatgpt-account-id": auth.accountId,
+    "content-type": "application/json",
+    originator: "codex_cli_rs",
+    "user-agent": "phi/0.1.0",
+    version: CODEX_VERSION,
+  };
+}
+
 async function responsesRequestOnce(body, { signal, emit }) {
   const auth = await loadAuth(signal);
   let response;
@@ -445,13 +457,7 @@ async function responsesRequestOnce(body, { signal, emit }) {
     response = await fetch(RESPONSES_URL, {
       method: "POST",
       signal,
-      headers: {
-        authorization: `Bearer ${auth.accessToken}`,
-        "chatgpt-account-id": auth.accountId,
-        "content-type": "application/json",
-        originator: "codex_cli_rs",
-        "user-agent": "phi/0.1.0",
-      },
+      headers: responsesHeaders(auth),
       body: JSON.stringify(body),
     });
   } catch (error) {

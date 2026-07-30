@@ -2,8 +2,25 @@ import {
   computeTools,
   readSse,
   responseAccumulator,
+  responsesHeaders,
   retryResponsesRequest,
 } from "../plugins/openai/plugin.js";
+
+Deno.test("provider identifies requests as Codex 0.146.0", () => {
+  const headers = responsesHeaders({
+    accessToken: "secret",
+    accountId: "account",
+  });
+  if (headers.version !== "0.146.0") {
+    throw new Error(`unexpected Codex version: ${headers.version}`);
+  }
+  if (
+    headers.originator !== "codex_cli_rs" ||
+    headers["chatgpt-account-id"] !== "account"
+  ) {
+    throw new Error("unexpected request identity headers");
+  }
+});
 
 Deno.test("provider exposes exactly the compute lifecycle tools", () => {
   const tools = computeTools();

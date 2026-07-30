@@ -176,7 +176,7 @@ It uses the existing ChatGPT subscription credentials in `~/.codex/auth.json` on
 
 The OpenAI plugin retries transient HTTP 5xx and connection failures four times with exponential jittered backoff. It separately retries transient stream failures five times and shows reconnect progress in the activity status. Provider results and tool calls are committed only after the stream completes, so a failed stream can be retried after output deltas. Model generation and `web.search` share this policy. Authentication, invalid-request, quota, context, policy, incomplete-response, and capacity failures are not retried.
 
-Provider requests use the Responses streaming endpoint, preserve provider items needed across turns, expose exactly the `compute`, `compute_poll`, and `compute_cancel` function tools, and opt into OpenAI server-managed compaction with `context_management: [{ type: "compaction" }]`. Phi has no local compactor or threshold.
+Provider requests use the Responses streaming endpoint and identify the wire contract with Codex's `version: 0.146.0` header. They preserve provider items needed across turns, expose exactly the `compute`, `compute_poll`, and `compute_cancel` function tools, and opt into OpenAI server-managed compaction with `context_management: [{ type: "compaction" }]`. Phi has no local compactor or threshold.
 
 No plugin or hosted provider operation can surface as another model-facing tool. Capabilities such as `web.search` run only when JavaScript inside `compute` calls them, and appear live as actions nested under that execution.
 
