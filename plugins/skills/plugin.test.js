@@ -261,6 +261,33 @@ Deno.test("enforces directory names, precedence, and canonical deduplication", a
   }
 });
 
+Deno.test("silently deduplicates skills exposed through aliased roots", async () => {
+  const root = await Deno.makeTempDir();
+  const home = await Deno.makeTempDir();
+  const messages = [];
+  const originalWarn = console.warn;
+  console.warn = (message) => messages.push(String(message));
+  try {
+    await Deno.mkdir(`${root}/.git`);
+    await writeSkill(`${root}/.skills/example`, "example");
+    await Deno.mkdir(`${root}/.codex`, { recursive: true });
+    await Deno.mkdir(`${root}/.claude`, { recursive: true });
+    await Deno.symlink(`${root}/.skills`, `${root}/.codex/skills`);
+    await Deno.symlink(`${root}/.skills`, `${root}/.claude/skills`);
+    await writeSkill(`${root}/.phi/skills/conflict`, "conflict", "phi");
+    await writeSkill(`${root}/.agents/skills/conflict`, "conflict", "agents");
+
+    const skills = await discoverSkills({ cwd: root, phiHome: home });
+    assert(skills.map((skill) => skill.name).join(",") === "conflict,example");
+    assert(messages.length === 1, JSON.stringify(messages));
+    assert(messages[0].startsWith("shadowed skill conflict:"), messages[0]);
+  } finally {
+    console.warn = originalWarn;
+    await Deno.remove(root, { recursive: true });
+    await Deno.remove(home, { recursive: true });
+  }
+});
+
 Deno.test("rejects escaping and broken direct-child symlinks", async () => {
   const root = await Deno.makeTempDir();
   const outside = await Deno.makeTempDir();

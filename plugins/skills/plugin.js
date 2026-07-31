@@ -424,11 +424,7 @@ export async function discoverSkills({ cwd, phiHome }) {
   const byPath = new Map();
   for (const skill of candidates) {
     const winner = byPath.get(skill.path);
-    if (winner) {
-      reporter.warn(
-        `duplicate skill path ${skill.path}; using ${winner.directory}/${winner.directoryName}`,
-      );
-    } else {
+    if (!winner) {
       byPath.set(skill.path, skill);
     }
   }
