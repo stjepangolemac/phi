@@ -890,16 +890,16 @@ async fn run_inner(
         if cancellation.is_cancelled() {
             bail!("cancelled");
         }
-        while let Ok(job_id) = compute_done_rx.try_recv() {
-            if detached_jobs.remove(&job_id) {
-                send(
-                    events,
-                    RuntimeEvent::ComputeCompleted {
-                        job_id: job_id.clone(),
-                    },
-                )?;
-                state.messages.push(compute_completion_message(&job_id));
-            }
+        if !detached_jobs.is_empty() {
+            arbitrate_detached_inputs(
+                DetachedWake::Pending,
+                &mut compute_done_rx,
+                &mut steering,
+                &mut detached_jobs,
+                &session,
+                &mut state,
+                events,
+            )?;
         }
         let mut stream = host
             .request_events(
@@ -969,17 +969,31 @@ async fn run_inner(
             if !provider.turn_complete {
                 continue;
             }
-            let queued = drain_steering(&mut steering);
-            if !queued.is_empty() {
-                send(
-                    events,
-                    RuntimeEvent::QueuedMessagesInjected {
-                        contents: queued.clone(),
-                    },
-                )?;
-                for content in queued {
-                    append_user_message(&session, &mut state, events, content)?;
+            if detached_jobs.is_empty() {
+                let queued = drain_steering(&mut steering);
+                if !queued.is_empty() {
+                    send(
+                        events,
+                        RuntimeEvent::QueuedMessagesInjected {
+                            contents: queued.clone(),
+                        },
+                    )?;
+                    for content in queued {
+                        append_user_message(&session, &mut state, events, content)?;
+                    }
+                    continue;
                 }
+            } else if arbitrate_detached_inputs(
+                DetachedWake::Pending,
+                &mut compute_done_rx,
+                &mut steering,
+                &mut detached_jobs,
+                &session,
+                &mut state,
+                events,
+            )?
+            .resume
+            {
                 continue;
             }
             if detached_jobs.is_empty() {
@@ -1009,34 +1023,16 @@ async fn run_inner(
                     completed = compute_done_rx.recv() => DetachedWake::Completion(completed),
                     messages = steering.recv() => DetachedWake::Steering(messages),
                 };
-                let batch = drain_detached_inputs(wake, &mut compute_done_rx, &mut steering);
-                let mut resume = false;
-                for job_id in batch.completed {
-                    if detached_jobs.remove(&job_id) {
-                        send(
-                            events,
-                            RuntimeEvent::ComputeCompleted {
-                                job_id: job_id.clone(),
-                            },
-                        )?;
-                        state.messages.push(compute_completion_message(&job_id));
-                        resume = true;
-                    }
-                }
-                if !batch.steering.is_empty() {
-                    send(
-                        events,
-                        RuntimeEvent::QueuedMessagesInjected {
-                            contents: batch.steering.clone(),
-                        },
-                    )?;
-                    for content in batch.steering {
-                        append_user_message_without_save(&session, &mut state, events, content)?;
-                    }
-                    resume = true;
-                }
-                if resume {
-                    session.save_state(&serde_json::to_string(&state)?)?;
+                let arbitration = arbitrate_detached_inputs(
+                    wake,
+                    &mut compute_done_rx,
+                    &mut steering,
+                    &mut detached_jobs,
+                    &session,
+                    &mut state,
+                    events,
+                )?;
+                if arbitration.resume {
                     send(
                         events,
                         RuntimeEvent::ActivityChanged {
@@ -1045,7 +1041,7 @@ async fn run_inner(
                     )?;
                     break;
                 }
-                if batch.channel_closed {
+                if arbitration.channel_closed {
                     return Ok(());
                 }
             }
@@ -1110,19 +1106,35 @@ async fn run_inner(
                 "content": text,
             }));
         }
-        let queued = drain_steering(&mut steering);
-        if !queued.is_empty() {
-            send(
-                events,
-                RuntimeEvent::QueuedMessagesInjected {
-                    contents: queued.clone(),
-                },
-            )?;
-            for content in queued {
-                append_user_message(&session, &mut state, events, content)?;
+        let detached_inputs_saved = if detached_jobs.is_empty() {
+            let queued = drain_steering(&mut steering);
+            if !queued.is_empty() {
+                send(
+                    events,
+                    RuntimeEvent::QueuedMessagesInjected {
+                        contents: queued.clone(),
+                    },
+                )?;
+                for content in queued {
+                    append_user_message(&session, &mut state, events, content)?;
+                }
             }
+            false
+        } else {
+            arbitrate_detached_inputs(
+                DetachedWake::Pending,
+                &mut compute_done_rx,
+                &mut steering,
+                &mut detached_jobs,
+                &session,
+                &mut state,
+                events,
+            )?
+            .resume
+        };
+        if !detached_inputs_saved {
+            session.save_state(&serde_json::to_string(&state)?)?;
         }
-        session.save_state(&serde_json::to_string(&state)?)?;
     }
 }
 
@@ -1917,6 +1929,7 @@ fn compute_completion_message(job_id: &str) -> Value {
 }
 
 enum DetachedWake {
+    Pending,
     Completion(Option<String>),
     Steering(Option<Vec<String>>),
 }
@@ -1935,6 +1948,7 @@ fn drain_detached_inputs(
 ) -> DetachedInputs {
     let mut batch = DetachedInputs::default();
     match wake {
+        DetachedWake::Pending => {}
         DetachedWake::Completion(Some(job_id)) => batch.completed.push(job_id),
         DetachedWake::Steering(Some(messages)) => batch.steering.extend(messages),
         DetachedWake::Completion(None) | DetachedWake::Steering(None) => {
@@ -1948,6 +1962,56 @@ fn drain_detached_inputs(
         batch.steering.extend(messages);
     }
     batch
+}
+
+struct DetachedArbitration {
+    resume: bool,
+    channel_closed: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn arbitrate_detached_inputs(
+    wake: DetachedWake,
+    completed: &mut mpsc::UnboundedReceiver<String>,
+    steering: &mut mpsc::UnboundedReceiver<Vec<String>>,
+    detached_jobs: &mut HashSet<String>,
+    session: &phi_core::session::Session,
+    state: &mut SessionState,
+    events: &mpsc::UnboundedSender<RuntimeEvent>,
+) -> Result<DetachedArbitration> {
+    let batch = drain_detached_inputs(wake, completed, steering);
+    let mut resume = false;
+    for job_id in batch.completed {
+        if detached_jobs.remove(&job_id) {
+            send(
+                events,
+                RuntimeEvent::ComputeCompleted {
+                    job_id: job_id.clone(),
+                },
+            )?;
+            state.messages.push(compute_completion_message(&job_id));
+            resume = true;
+        }
+    }
+    if !batch.steering.is_empty() {
+        send(
+            events,
+            RuntimeEvent::QueuedMessagesInjected {
+                contents: batch.steering.clone(),
+            },
+        )?;
+        for content in batch.steering {
+            append_user_message_without_save(session, state, events, content)?;
+        }
+        resume = true;
+    }
+    if resume {
+        session.save_state(&serde_json::to_string(state)?)?;
+    }
+    Ok(DetachedArbitration {
+        resume,
+        channel_closed: batch.channel_closed,
+    })
 }
 
 fn append_user_message(
@@ -3233,6 +3297,33 @@ export default {
             messages: [],
           };
         }
+        if (prompt === "runtime-detached-boundary-race") {
+          if (results.length === 0) return {
+            toolCalls: [{
+              callId: "detach-race", name: "compute", arguments: JSON.stringify({
+                code: "return await fixture.read({delayMs: 50});", detachAfterMs: 0,
+              }),
+            }, {
+              callId: "hold-boundary", name: "compute", arguments: JSON.stringify({
+                code: "return await fixture.read({delayMs: 500});",
+              }),
+            }],
+            messages: [],
+          };
+          const relevant = params.messages.filter((message) =>
+            (message.kind === "notification" && message.name === "compute.completed") ||
+            (message.role === "user" && message.content.startsWith("boundary guide "))
+          );
+          const ordered = relevant.length === 3 &&
+            relevant[0].kind === "notification" &&
+            relevant[1].content === "boundary guide 1" &&
+            relevant[2].content === "boundary guide 2";
+          return {
+            output: ordered ? "boundary inputs ordered" : "boundary inputs out of order",
+            turnComplete: true,
+            messages: [],
+          };
+        }
         if (results.length === 0) {
           return {
             toolCalls: [{ callId: "first", name: "compute", arguments: JSON.stringify({ code: "return await fixture.read();" }) }],
@@ -3537,6 +3628,118 @@ export default {
                         ))
                         .count(),
                     1
+                );
+                running.await.unwrap().unwrap();
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn detached_completion_precedes_fifo_steering_at_post_tool_boundary() {
+        let _runtime = isolate_top_level_runtime().await;
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let cwd = tempfile::tempdir().unwrap();
+                let (home, fixture_host, _) = child_test_host(cwd.path()).await;
+                drop(fixture_host);
+                let options = runtime_test_options(&home, cwd.path());
+                let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+                let (steering_tx, steering_rx) = mpsc::unbounded_channel();
+                let cancellation = CancellationToken::new();
+                let run_cancellation = cancellation.clone();
+                let running = tokio::task::spawn_local(async move {
+                    run(
+                        options,
+                        vec!["runtime-detached-boundary-race".into()],
+                        &events_tx,
+                        steering_rx,
+                        &run_cancellation,
+                    )
+                    .await
+                });
+                let mut events = Vec::new();
+
+                loop {
+                    let event = tokio::time::timeout(Duration::from_secs(4), events_rx.recv())
+                        .await
+                        .expect("runtime did not detach the racing computation")
+                        .expect("runtime stopped before detaching the racing computation");
+                    let detached = matches!(event, RuntimeEvent::ComputeDetached { .. });
+                    events.push(event);
+                    if detached {
+                        break;
+                    }
+                }
+                steering_tx.send(vec!["boundary guide 1".into()]).unwrap();
+                steering_tx.send(vec!["boundary guide 2".into()]).unwrap();
+
+                loop {
+                    let event = tokio::time::timeout(Duration::from_secs(4), events_rx.recv())
+                        .await
+                        .expect("runtime did not finish the boundary race")
+                        .expect("runtime stopped during the boundary race");
+                    let terminal = matches!(
+                        &event,
+                        RuntimeEvent::Finished { content } if content == "boundary inputs ordered"
+                    );
+                    events.push(event);
+                    if terminal {
+                        break;
+                    }
+                }
+
+                let completion = events
+                    .iter()
+                    .position(|event| matches!(event, RuntimeEvent::ComputeCompleted { .. }))
+                    .expect("missing compute completion event");
+                let injected = events
+                    .iter()
+                    .position(|event| {
+                        matches!(
+                            event,
+                            RuntimeEvent::QueuedMessagesInjected { contents }
+                                if contents == &["boundary guide 1", "boundary guide 2"]
+                        )
+                    })
+                    .expect("missing queued guidance event");
+                let first_guidance = events
+                    .iter()
+                    .position(|event| {
+                        matches!(
+                            event,
+                            RuntimeEvent::UserMessage { content } if content == "boundary guide 1"
+                        )
+                    })
+                    .expect("missing first guidance event");
+                let second_guidance = events
+                    .iter()
+                    .position(|event| {
+                        matches!(
+                            event,
+                            RuntimeEvent::UserMessage { content } if content == "boundary guide 2"
+                        )
+                    })
+                    .expect("missing second guidance event");
+                assert!(completion < injected);
+                assert!(injected < first_guidance);
+                assert!(first_guidance < second_guidance);
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|event| matches!(event, RuntimeEvent::ComputeCompleted { .. }))
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|event| matches!(
+                            event,
+                            RuntimeEvent::UserMessage { content }
+                                if content.starts_with("boundary guide ")
+                        ))
+                        .count(),
+                    2
                 );
                 running.await.unwrap().unwrap();
             })
