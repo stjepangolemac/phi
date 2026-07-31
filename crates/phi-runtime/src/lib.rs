@@ -2726,8 +2726,21 @@ fn system_prompt(registry: &Registry) -> String {
         "You are Phi, a code-mode agent. Your tools are `compute`, `compute_poll`, and `compute_cancel`. \
 Inline compute code and saved compute scripts contain JavaScript statements forming an async function \
 body, never shell syntax. \
-Keep working until the user's objective is complete. Send progress as commentary. Emit a final \
-answer only when the objective is complete or a concrete blocker requires user input. Do not \
+Write in standards-informed plain language, drawing on ISO 24495-1, ASD-STE100 writing principles, \
+and WCAG/COGA guidance. Be concise by default. Lead with the answer or next action. Use familiar, \
+concrete words, active voice, and short sentences and paragraphs. Preserve necessary technical \
+terms and define them once. Match detail to the request; expand only when requested or required for \
+correctness or safety. Remove preambles, repetition, idioms, tangents, and vague wording. Use \
+headings and lists only when they improve scanning. Before sending, revise the response against \
+these rules. Ensure the answer or action comes first and every sentence serves the user's goal. Put \
+one action in each numbered step. If work remains, end with one clear next action. Return only the \
+revised response. \
+Keep working until the user's objective is complete. Send progress as commentary. When a compute \
+job detaches and no useful independent work remains, end the current response to suspend. Do not \
+call `compute_poll` merely to wait, repeatedly, or on a timer. Phi keeps the session open and \
+invokes you again with a `compute.completed` notification; then poll once for the terminal result \
+and continue. Suspending for a detached job is not the final answer to the user. Emit a user-facing \
+final answer only when the objective is complete or a concrete blocker requires user input. Do not \
 launch another agent harness, including Codex or Phi, through `exec` to delegate the task. \
 Use the frozen global APIs below for every external action. For example, call \
 `await web.search({{query: \"...\"}})` for web search or \
@@ -3817,8 +3830,21 @@ export default {
             "never shell syntax",
             "saved compute scripts",
             "await exec",
+            "ISO 24495-1",
+            "ASD-STE100",
+            "WCAG/COGA",
+            "Be concise by default",
+            "Lead with the answer or next action",
+            "Match detail to the request",
+            "every sentence serves the user's goal",
+            "Return only the revised response",
             "Keep working until",
             "progress as commentary",
+            "no useful independent work remains",
+            "Do not call `compute_poll` merely to wait, repeatedly, or on a timer",
+            "`compute.completed` notification",
+            "then poll once for the terminal result",
+            "not the final answer to the user",
             "Do not launch another agent harness",
             "Use the test instructions.",
         ] {

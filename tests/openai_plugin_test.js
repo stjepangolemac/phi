@@ -48,6 +48,18 @@ Deno.test("provider exposes exactly the compute lifecycle tools", () => {
   if (poll.parameters.properties.waitMs.maximum !== 30000) {
     throw new Error("compute_poll wait must be bounded at 30000ms");
   }
+  for (
+    const expected of [
+      "after compute.completed",
+      "Do not poll repeatedly or solely to wait",
+      "rely on completion notification",
+      "one bounded in-turn wait",
+    ]
+  ) {
+    if (!poll.description.includes(expected)) {
+      throw new Error("compute_poll description missing " + expected);
+    }
+  }
   const compute = tools.find((tool) => tool.name === "compute");
   for (
     const expected of [

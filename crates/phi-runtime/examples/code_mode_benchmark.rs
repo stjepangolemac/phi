@@ -65,7 +65,7 @@ async fn main() -> Result<()> {
         },
         {
             "type": "function", "name": "compute_poll",
-            "description": "Inspect a computation, optionally wait, or request a bounded output tail for one capability invocation. Default wait is 0ms and default output bytes is 4096.",
+            "description": "Inspect a computation for an immediate decision, retrieve its terminal result after compute.completed, or request a bounded capability output tail. Do not poll repeatedly or solely to wait; suspend the response and rely on completion notification. Use waitMs only for one bounded in-turn wait when immediate completion is expected. Default wait is 0ms and default output bytes is 4096.",
             "strict": false,
             "parameters": {
                 "type": "object",
