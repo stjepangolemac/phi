@@ -17,6 +17,10 @@ use phi_runtime::{
     CommandAction, CommandCatalog, CommandExecution, CommandInvocation, Handle, RunOptions,
     RuntimeEvent,
 };
+use pulldown_cmark::{
+    CodeBlockKind, Event as MarkdownEvent, Options as MarkdownOptions, Parser as MarkdownParser,
+    Tag as MarkdownTag, TagEnd as MarkdownTagEnd,
+};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -169,9 +173,11 @@ struct SelectionPoint {
 struct TranscriptSelection {
     anchor: SelectionPoint,
     head: SelectionPoint,
+    width: usize,
     dragging: bool,
     drag_occurred: bool,
     edge_scroll: Option<EdgeScroll>,
+    mouse_column: u16,
     mouse_row: u16,
 }
 
@@ -358,19 +364,27 @@ impl App {
     }
 
     fn push_transcript(&mut self, role: impl Into<String>, content: impl Into<String>) {
+        self.clear_transcript_selection();
         self.transcript.push((role.into(), content.into()));
         self.transcript_cache.push(None);
     }
 
     fn transcript_changed(&mut self, index: usize) {
+        self.clear_transcript_selection();
         if let Some(cache) = self.transcript_cache.get_mut(index) {
             *cache = None;
         }
     }
 
     fn current_model_changed(&mut self) {
+        self.clear_transcript_selection();
         self.current_model_revision = self.current_model_revision.wrapping_add(1);
         self.current_model_cache = None;
+    }
+
+    fn clear_transcript_selection(&mut self) {
+        self.selection = None;
+        self.selection_viewport = None;
     }
 
     fn on_tick(&mut self) {
@@ -381,6 +395,7 @@ impl App {
         for execution_id in executions {
             self.refresh_action_group(&execution_id, false, None);
         }
+        self.auto_scroll_selection();
     }
 
     fn refresh_action_group(&mut self, execution_id: &str, completed: bool, failure: Option<&str>) {
@@ -497,6 +512,7 @@ impl App {
     }
 
     fn remove_displayed_restart_messages(&mut self, messages: &[String]) {
+        self.clear_transcript_selection();
         for message in messages.iter().rev() {
             if let Some(index) = self
                 .transcript
@@ -601,6 +617,7 @@ impl App {
     }
 
     fn reset_chat_state(&mut self) {
+        self.clear_transcript_selection();
         self.transcript.clear();
         self.history_hydrated = false;
         self.transcript_cache.clear();
@@ -780,6 +797,7 @@ impl App {
         self.session_id = Some(id.into());
         self.catalog = catalog;
         self.token_budget = selected_context_window(&self.catalog);
+        self.clear_transcript_selection();
         self.transcript.clear();
         self.transcript_cache.clear();
         self.transcript_offsets.clear();
@@ -1178,6 +1196,7 @@ impl App {
         if self.history_hydrated {
             return;
         }
+        self.clear_transcript_selection();
         let trailing = std::mem::take(&mut self.transcript);
         self.transcript_cache.clear();
         let mut tool_names = HashMap::new();
@@ -1388,20 +1407,27 @@ impl App {
             MouseEventKind::ScrollUp => self.scroll_up(3),
             MouseEventKind::ScrollDown => self.scroll_down(3),
             MouseEventKind::Down(MouseButton::Left) => {
+                let width = self.selection_viewport.map(|viewport| viewport.width);
                 self.selection =
                     self.selection_point(event.column, event.row, false)
                         .map(|point| TranscriptSelection {
                             anchor: point,
                             head: point,
+                            width: width.expect("selection point requires a viewport"),
                             dragging: true,
                             drag_occurred: false,
                             edge_scroll: None,
+                            mouse_column: event.column,
                             mouse_row: event.row,
                         });
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                let dragging = self.selection.is_some_and(|selection| selection.dragging);
-                if dragging
+                let moved = self.selection.is_some_and(|selection| {
+                    selection.dragging
+                        && (selection.mouse_column != event.column
+                            || selection.mouse_row != event.row)
+                });
+                if moved
                     && let Some(point) = self.drag_selection_point(event.column, event.row)
                     && let Some(selection) = &mut self.selection
                 {
@@ -1417,6 +1443,9 @@ impl App {
                 {
                     selection.head = point;
                     selection.dragging = false;
+                    selection.edge_scroll = None;
+                    selection.mouse_column = event.column;
+                    selection.mouse_row = event.row;
                     if !selection.drag_occurred {
                         self.selection = None;
                         return None;
@@ -1481,6 +1510,7 @@ impl App {
             }
             if let Some(selection) = &mut self.selection {
                 selection.edge_scroll = Some(EdgeScroll::Up);
+                selection.mouse_column = column;
                 selection.mouse_row = row;
             }
             return self.selection_point(column, viewport.screen_row, true);
@@ -1500,24 +1530,36 @@ impl App {
             }
             if let Some(selection) = &mut self.selection {
                 selection.edge_scroll = Some(EdgeScroll::Down);
+                selection.mouse_column = column;
                 selection.mouse_row = row;
             }
             return self.selection_point(column, last_screen_row, true);
         }
         if let Some(selection) = &mut self.selection {
             selection.edge_scroll = None;
+            selection.mouse_column = column;
             selection.mouse_row = row;
         }
         self.selection_point(column, row, true)
     }
 
+    fn auto_scroll_selection(&mut self) {
+        let Some((column, row)) = self.selection.and_then(|selection| {
+            (selection.dragging && selection.edge_scroll.is_some())
+                .then_some((selection.mouse_column, selection.mouse_row))
+        }) else {
+            return;
+        };
+        if let Some(point) = self.drag_selection_point(column, row)
+            && let Some(selection) = &mut self.selection
+        {
+            selection.head = point;
+        }
+    }
+
     fn selected_text(&self) -> Option<ClipboardSelection> {
         let selection = self.selection?;
-        let (start, end) = if selection.anchor <= selection.head {
-            (selection.anchor, selection.head)
-        } else {
-            (selection.head, selection.anchor)
-        };
+        let (start, end) = selection_bounds(selection, selection.width)?;
         let line_count = transcript_copy_line_count(self);
         if start.row >= line_count {
             return None;
@@ -1579,6 +1621,13 @@ impl App {
                     pending_newlines = 0;
                     started = true;
                 }
+                if row == end.row && touched && text.is_empty() {
+                    match line.break_after {
+                        CopyBreak::None => {}
+                        CopyBreak::Hard(count) => pending_newlines += count,
+                        CopyBreak::Block => pending_newlines = pending_newlines.max(1),
+                    }
+                }
             }
             if row < end.row && started {
                 match line.break_after {
@@ -1588,6 +1637,13 @@ impl App {
                 }
             }
         }
+        if pending_newlines > MAX_CLIPBOARD_TEXT_BYTES - output.len() {
+            return Some(ClipboardSelection {
+                text: output,
+                truncated: true,
+            });
+        }
+        output.extend(std::iter::repeat_n('\n', pending_newlines));
         started.then_some(ClipboardSelection {
             text: output,
             truncated: false,
@@ -1829,6 +1885,7 @@ async fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> R
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut frame_tick = tokio::time::interval(Duration::from_millis(16));
     frame_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tick.tick().await;
     frame_tick.tick().await;
     terminal.draw(|frame| draw(frame, app))?;
     let mut redraw = false;
@@ -1853,7 +1910,10 @@ async fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> R
                 }
                 redraw = true;
             }
-            _ = tick.tick(), if app.turn_started.is_some() => {
+            _ = tick.tick(), if app.turn_started.is_some()
+                || app.selection.is_some_and(|selection| {
+                    selection.dragging && selection.edge_scroll.is_some()
+                }) => {
                 app.on_tick();
                 redraw = true;
             },
@@ -2369,6 +2429,7 @@ fn sync_transcript_cache(app: &mut App, width: usize) {
             previous_kind = Some(kind);
         }
     }
+    let geometry_changed = first_changed.is_some();
     if let Some(first_changed) = first_changed {
         app.transcript_offsets.truncate(first_changed);
         let mut offset = app.transcript_offsets.last().copied().unwrap_or_default();
@@ -2379,6 +2440,9 @@ fn sync_transcript_cache(app: &mut App, width: usize) {
             offset += block.lines.len();
             app.transcript_offsets.push(offset);
         }
+    }
+    if geometry_changed {
+        app.clear_transcript_selection();
     }
 }
 
@@ -2401,6 +2465,7 @@ fn sync_live_model_cache(app: &mut App, width: usize) {
                 || cache.block.previous_kind != previous_kind
         });
         if stale {
+            app.clear_transcript_selection();
             let mut model_lines = Vec::new();
             let copy_lines = push_transcript_block(
                 &mut model_lines,
@@ -2628,6 +2693,48 @@ fn transcript_copy_line(app: &App, row: usize) -> Option<&CopyLine> {
         .get(live_row)
 }
 
+/// Mouse drag coordinates identify the active endpoint cell. The active cell
+/// is excluded and the anchor cell is included. Entering either adjacent cell
+/// therefore selects exactly the anchor, without requiring terminals to emit a
+/// same-coordinate drag event.
+fn selection_bounds(
+    selection: TranscriptSelection,
+    width: usize,
+) -> Option<(SelectionPoint, SelectionPoint)> {
+    if !selection.drag_occurred || width == 0 {
+        return None;
+    }
+    if selection.anchor < selection.head {
+        let end = if selection.head.column > 0 {
+            SelectionPoint {
+                row: selection.head.row,
+                column: selection.head.column - 1,
+            }
+        } else {
+            SelectionPoint {
+                row: selection.head.row.checked_sub(1)?,
+                column: width - 1,
+            }
+        };
+        Some((selection.anchor, end))
+    } else if selection.head < selection.anchor {
+        let start = if selection.head.column + 1 < width {
+            SelectionPoint {
+                row: selection.head.row,
+                column: selection.head.column + 1,
+            }
+        } else {
+            SelectionPoint {
+                row: selection.head.row.saturating_add(1),
+                column: 0,
+            }
+        };
+        Some((start, selection.anchor))
+    } else {
+        Some((selection.anchor, selection.anchor))
+    }
+}
+
 fn selected_column_ranges(line: &CopyLine, first: usize, last: usize) -> Vec<(usize, usize)> {
     let Some(text) = line.text.as_deref() else {
         return Vec::new();
@@ -2657,10 +2764,8 @@ fn highlight_transcript_selection(frame: &mut Frame, app: &App) {
     let (Some(selection), Some(viewport)) = (app.selection, app.selection_viewport) else {
         return;
     };
-    let (start, end) = if selection.anchor <= selection.head {
-        (selection.anchor, selection.head)
-    } else {
-        (selection.head, selection.anchor)
+    let Some((start, end)) = selection_bounds(selection, selection.width) else {
+        return;
     };
     let visible_end = viewport.first_row + viewport.rows;
     let first_row = start.row.max(viewport.first_row);
@@ -2921,46 +3026,172 @@ struct MarkdownBlockStyle {
 }
 
 #[derive(Clone, Copy)]
-enum FenceCopyBoundary {
-    Open(Option<usize>),
-    Close(Option<usize>),
+enum MarkdownLineRole {
+    Other,
+    CodeOpen(Option<usize>),
+    Code,
+    CodeClose(Option<usize>),
 }
 
-fn fence_copy_boundaries(content: &str) -> Vec<FenceCopyBoundary> {
+struct SourceCodeBlock {
+    info: String,
+    lines: Vec<String>,
+    rendered_lines: Vec<String>,
+    first_source_line: usize,
+    last_source_line: usize,
+    before_newlines: Option<usize>,
+    after_newlines: Option<usize>,
+}
+
+fn markdown_parse_options() -> MarkdownOptions {
+    MarkdownOptions::ENABLE_STRIKETHROUGH
+        | MarkdownOptions::ENABLE_TASKLISTS
+        | MarkdownOptions::ENABLE_HEADING_ATTRIBUTES
+        | MarkdownOptions::ENABLE_YAML_STYLE_METADATA_BLOCKS
+        | MarkdownOptions::ENABLE_SUPERSCRIPT
+        | MarkdownOptions::ENABLE_SUBSCRIPT
+}
+
+fn source_code_blocks(content: &str) -> Vec<SourceCodeBlock> {
     let source_lines = content.split('\n').collect::<Vec<_>>();
-    let mut in_code = false;
-    let mut boundaries = Vec::new();
-    for (index, line) in source_lines.iter().enumerate() {
-        if !line.trim_start().starts_with("```") {
-            continue;
+    let mut current = None::<(String, std::ops::Range<usize>, Vec<String>)>;
+    let mut blocks = Vec::new();
+    for (event, range) in
+        MarkdownParser::new_ext(content, markdown_parse_options()).into_offset_iter()
+    {
+        match event {
+            MarkdownEvent::Start(MarkdownTag::CodeBlock(kind)) => {
+                let info = match kind {
+                    CodeBlockKind::Fenced(info) => info.into_string(),
+                    CodeBlockKind::Indented => String::new(),
+                };
+                current = Some((info, range, Vec::new()));
+            }
+            MarkdownEvent::Text(text) => {
+                if let Some((_, _, events)) = &mut current {
+                    events.push(text.into_string());
+                }
+            }
+            MarkdownEvent::End(MarkdownTagEnd::CodeBlock) => {
+                let Some((info, range, events)) = current.take() else {
+                    continue;
+                };
+                let first_line = content[..range.start]
+                    .bytes()
+                    .filter(|byte| *byte == b'\n')
+                    .count();
+                let mut last_line = content[..range.end]
+                    .bytes()
+                    .filter(|byte| *byte == b'\n')
+                    .count();
+                if range.end > range.start && content.as_bytes()[range.end - 1] == b'\n' {
+                    last_line = last_line.saturating_sub(1);
+                }
+                let blank_before = source_lines[..first_line]
+                    .iter()
+                    .rev()
+                    .take_while(|line| line.trim().is_empty())
+                    .count();
+                let blank_after = source_lines[last_line.saturating_add(1)..]
+                    .iter()
+                    .take_while(|line| line.trim().is_empty())
+                    .count();
+                let has_before = source_lines[..first_line.saturating_sub(blank_before)]
+                    .iter()
+                    .any(|line| !line.trim().is_empty());
+                let has_after = source_lines[last_line.saturating_add(1 + blank_after)..]
+                    .iter()
+                    .any(|line| !line.trim().is_empty());
+                let mut rendered_lines = Vec::<String>::new();
+                for event in &events {
+                    let mut event_lines = event.lines();
+                    if let Some(first) = event_lines.next() {
+                        if let Some(last) = rendered_lines.last_mut() {
+                            last.push_str(first);
+                        } else {
+                            rendered_lines.push(first.to_owned());
+                        }
+                    }
+                    rendered_lines.extend(event_lines.map(str::to_owned));
+                }
+                let code = events.concat();
+                blocks.push(SourceCodeBlock {
+                    info,
+                    lines: code.lines().map(str::to_owned).collect(),
+                    rendered_lines,
+                    first_source_line: first_line,
+                    last_source_line: last_line,
+                    before_newlines: has_before.then_some(blank_before + 1),
+                    after_newlines: has_after.then_some(blank_after + 1),
+                });
+            }
+            _ => {}
         }
-        if in_code {
-            let blank_lines = source_lines[index + 1..]
-                .iter()
-                .take_while(|line| line.trim().is_empty())
-                .count();
-            let has_following_content = source_lines[index + 1 + blank_lines..]
-                .iter()
-                .any(|line| !line.trim().is_empty() && !line.trim_start().starts_with("```"));
-            boundaries.push(FenceCopyBoundary::Close(
-                has_following_content.then_some(blank_lines + 1),
-            ));
-        } else {
-            let blank_lines = source_lines[..index]
-                .iter()
-                .rev()
-                .take_while(|line| line.trim().is_empty())
-                .count();
-            let has_preceding_content = source_lines[..index.saturating_sub(blank_lines)]
-                .iter()
-                .any(|line| !line.trim().is_empty() && !line.trim_start().starts_with("```"));
-            boundaries.push(FenceCopyBoundary::Open(
-                has_preceding_content.then_some(blank_lines + 1),
-            ));
-        }
-        in_code = !in_code;
     }
-    boundaries
+    blocks
+}
+
+fn markdown_line_roles(content: &str, lines: &mut Vec<Line<'_>>) -> Vec<MarkdownLineRole> {
+    let mut roles = vec![MarkdownLineRole::Other; lines.len()];
+    let mut search_start = 0;
+    for block in source_code_blocks(content) {
+        let opening = format!("```{}", block.info);
+        let rendered_sequence_len = block.rendered_lines.len() + 2;
+        let found = (search_start..lines.len()).find(|index| {
+            if index.saturating_add(rendered_sequence_len) > lines.len() {
+                return false;
+            }
+            let rendered = lines[*index].to_string();
+            let Some(prefix) = rendered.strip_suffix(&opening) else {
+                return false;
+            };
+            block
+                .rendered_lines
+                .iter()
+                .enumerate()
+                .all(|(offset, source)| {
+                    lines[index + offset + 1].to_string() == format!("{prefix}{source}")
+                })
+                && lines[index + rendered_sequence_len - 1].to_string() == format!("{prefix}```")
+        });
+        let Some(open_index) = found else {
+            debug_assert!(
+                false,
+                "CommonMark code block did not match rendered lines: info={:?}, source={:?}, rendered={:?}",
+                block.info,
+                block.lines,
+                lines.iter().map(Line::to_string).collect::<Vec<_>>()
+            );
+            continue;
+        };
+        let rendered = lines[open_index].to_string();
+        let prefix = rendered
+            .strip_suffix(&opening)
+            .expect("matched code block opening");
+        if block.lines != block.rendered_lines {
+            let style = lines[open_index + 1].style;
+            let replacements = block
+                .lines
+                .iter()
+                .map(|source| Line::styled(format!("{prefix}{source}"), style));
+            lines.splice(
+                open_index + 1..open_index + rendered_sequence_len - 1,
+                replacements,
+            );
+            roles.splice(
+                open_index + 1..open_index + rendered_sequence_len - 1,
+                std::iter::repeat_n(MarkdownLineRole::Other, block.lines.len()),
+            );
+        }
+        let sequence_len = block.lines.len() + 2;
+        roles[open_index] = MarkdownLineRole::CodeOpen(block.before_newlines);
+        for role in &mut roles[open_index + 1..open_index + sequence_len - 1] {
+            *role = MarkdownLineRole::Code;
+        }
+        roles[open_index + sequence_len - 1] = MarkdownLineRole::CodeClose(block.after_newlines);
+        search_start = open_index + sequence_len;
+    }
+    roles
 }
 
 fn push_markdown_content(
@@ -2973,7 +3204,8 @@ fn push_markdown_content(
     let mut copy_lines: Vec<CopyLine> = Vec::new();
     let code_padding = block.code_inset;
     let options = tui_markdown::Options::new(PhiMarkdown);
-    let markdown = tui_markdown::from_str_with_options(content, &options);
+    let mut markdown = tui_markdown::from_str_with_options(content, &options);
+    let markdown_roles = markdown_line_roles(content, &mut markdown.lines);
     let content_width = width.saturating_sub(2).max(1);
     let mut marked = false;
     let mut in_code = false;
@@ -2981,26 +3213,24 @@ fn push_markdown_content(
     let mut list_item_indents = Vec::new();
     let mut continuation_hints = list_continuation_hints(content).into_iter().peekable();
     let mut previous_was_blank = false;
-    let mut fence_boundaries = fence_copy_boundaries(content).into_iter();
     let mut suppress_post_fence_blanks = false;
-    let mut markdown_lines = markdown.lines.into_iter().peekable();
-    while let Some(mut line) = markdown_lines.next() {
+    let mut markdown_lines = markdown.lines.into_iter().zip(markdown_roles).peekable();
+    while let Some((mut line, line_role)) = markdown_lines.next() {
         let marker_text = line.to_string();
         if is_list_marker_only(&marker_text)
-            && let Some(next) = markdown_lines.peek()
+            && let Some((next, _)) = markdown_lines.peek()
             && !next.to_string().trim().is_empty()
         {
-            let item = markdown_lines.next().expect("peeked list item");
+            let (item, _) = markdown_lines.next().expect("peeked list item");
             if !marker_text.chars().last().is_some_and(char::is_whitespace) {
                 line.spans.push(Span::raw(" "));
             }
             line.spans.extend(item.spans);
         }
         let plain = line.to_string();
-        if plain.trim_start().starts_with("```") {
-            if in_code {
-                let boundary = fence_boundaries.next();
-                if let Some(FenceCopyBoundary::Close(Some(newlines))) = boundary
+        match line_role {
+            MarkdownLineRole::CodeClose(after_newlines) => {
+                if let Some(newlines) = after_newlines
                     && let Some(last) = copy_lines.iter_mut().rev().find(|line| {
                         line.text
                             .as_deref()
@@ -3011,10 +3241,11 @@ fn push_markdown_content(
                 }
                 in_code = false;
                 suppress_post_fence_blanks = true;
-            } else {
-                let boundary = fence_boundaries.next();
+                continue;
+            }
+            MarkdownLineRole::CodeOpen(before_newlines) => {
                 // tui-markdown inserts one blank line before every non-leading
-                // fence. Replace that renderer-owned padding with our single
+                // code block. Replace that renderer-owned padding with our single
                 // intentional prose/code separator, while leaving any blank
                 // lines inside the preceding code block untouched.
                 if lines
@@ -3031,7 +3262,7 @@ fn push_markdown_content(
                 }) {
                     *copy_line = CopyLine::ui();
                 }
-                if let Some(FenceCopyBoundary::Open(Some(newlines))) = boundary
+                if let Some(newlines) = before_newlines
                     && let Some(last) = copy_lines.iter_mut().rev().find(|line| {
                         line.text
                             .as_deref()
@@ -3049,8 +3280,10 @@ fn push_markdown_content(
                 }
                 in_code = true;
                 suppress_post_fence_blanks = false;
+                continue;
             }
-            continue;
+            MarkdownLineRole::Code => in_code = true,
+            MarkdownLineRole::Other => {}
         }
         let renderer_fence_padding = suppress_post_fence_blanks && plain.trim().is_empty();
         if !plain.trim().is_empty() {
@@ -3204,6 +3437,24 @@ fn push_markdown_content(
         ));
         copy_lines.push(CopyLine::content(2, String::new()));
     }
+    let trailing_blank_lines = content
+        .bytes()
+        .rev()
+        .take_while(|byte| *byte == b'\n')
+        .count()
+        .saturating_sub(1);
+    for _ in 0..trailing_blank_lines {
+        if let Some(last) = copy_lines.iter_mut().rev().find(|line| line.text.is_some()) {
+            last.break_after = CopyBreak::Hard(1);
+        }
+        lines.push(Line::styled(
+            " ".repeat(width),
+            block.block.patch(block.base),
+        ));
+        let mut blank = CopyLine::content(width.min(2), String::new());
+        blank.break_after = CopyBreak::Hard(1);
+        copy_lines.push(blank);
+    }
     if lines.len() > content_start && block.vertical_inset > 0 {
         let padding = || Line::styled(" ".repeat(width), block.block.patch(block.base));
         lines.splice(
@@ -3217,7 +3468,9 @@ fn push_markdown_content(
         );
         copy_lines.extend(std::iter::repeat_with(CopyLine::ui).take(block.vertical_inset));
     }
-    if let Some(last) = copy_lines.iter_mut().rev().find(|line| line.text.is_some()) {
+    if trailing_blank_lines == 0
+        && let Some(last) = copy_lines.iter_mut().rev().find(|line| line.text.is_some())
+    {
         last.break_after = CopyBreak::None;
     }
     debug_assert_eq!(lines.len() - content_start, copy_lines.len());
@@ -3271,21 +3524,12 @@ fn list_continuation_hints(content: &str) -> Vec<ListContinuationHint> {
     let mut hints = Vec::new();
     let mut marker = 0;
     let mut after_blank = false;
-    let mut fence = None;
-    for line in content.lines() {
-        let trimmed = line.trim_start();
-        if let Some(delimiter) = fence {
-            if trimmed.starts_with(delimiter) {
-                fence = None;
-            }
-            continue;
-        }
-        if trimmed.starts_with("```") {
-            fence = Some("```");
-            continue;
-        }
-        if trimmed.starts_with("~~~") {
-            fence = Some("~~~");
+    let code_lines = source_code_blocks(content)
+        .into_iter()
+        .flat_map(|block| block.first_source_line..=block.last_source_line)
+        .collect::<HashSet<_>>();
+    for (line_index, line) in content.lines().enumerate() {
+        if code_lines.contains(&line_index) {
             continue;
         }
         if line.trim().is_empty() {
@@ -3792,7 +4036,25 @@ mod tests {
 
     fn drag_selection(app: &mut App, start: (usize, usize), end: (usize, usize)) -> String {
         let (start_column, start_row) = screen_point(app, start.0, start.1);
-        let (end_column, end_row) = screen_point(app, end.0, end.1);
+        let width = app.selection_viewport.expect("selection viewport").width;
+        let endpoint = if start < end {
+            if end.1 + 1 < width {
+                (end.0, end.1 + 1)
+            } else {
+                (end.0 + 1, 0)
+            }
+        } else if end < start {
+            if end.1 > 0 {
+                (end.0, end.1 - 1)
+            } else {
+                (end.0 - 1, width - 1)
+            }
+        } else if end.1 + 1 < width {
+            (end.0, end.1 + 1)
+        } else {
+            (end.0, end.1 - 1)
+        };
+        let (end_column, end_row) = screen_point(app, endpoint.0, endpoint.1);
         assert_eq!(
             app.on_mouse(mouse(
                 MouseEventKind::Down(MouseButton::Left),
@@ -5211,7 +5473,7 @@ mod tests {
         let row = copy_row(&app, "abcdef");
 
         assert_eq!(drag_selection(&mut app, (row, 3), (row, 5)), "bcd");
-        assert_eq!(drag_selection(&mut app, (row, 0), (row, 19)), "abcdef");
+        assert_eq!(drag_selection(&mut app, (row, 0), (row, 9)), "abcdef");
 
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         let viewport = app.selection_viewport.unwrap();
@@ -5330,6 +5592,53 @@ mod tests {
     }
 
     #[test]
+    fn commonmark_code_blocks_copy_content_and_source_spacing() {
+        let cases = [
+            (
+                "before\n\n~~~text\ntilde code\n~~~\n\nafter",
+                "before\n\ntilde code\n\nafter",
+            ),
+            (
+                "before\n\n````text\n```\ncode\n````\n\nafter",
+                "before\n\n```\ncode\n\nafter",
+            ),
+            (
+                "before\n\n    indented code\n    second line\n\nafter",
+                "before\n\nindented code\nsecond line\n\nafter",
+            ),
+        ];
+        for (content, expected) in cases {
+            let mut app = app();
+            app.push_transcript("phi", content);
+            let mut terminal = Terminal::new(TestBackend::new(40, 16)).unwrap();
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let before = copy_row(&app, "before");
+            let after = copy_row(&app, "after");
+
+            assert_eq!(
+                drag_selection(&mut app, (before, 2), (after, 6)),
+                expected,
+                "copying {content:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn selecting_a_trailing_blank_source_line_preserves_its_newline() {
+        let mut app = app();
+        app.push_transcript("phi", "alpha\n\n");
+        let mut terminal = Terminal::new(TestBackend::new(20, 10)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let alpha = copy_row(&app, "alpha");
+        let blank = copy_row(&app, "");
+
+        assert_eq!(
+            drag_selection(&mut app, (alpha, 2), (blank, 2)),
+            "alpha\n\n"
+        );
+    }
+
+    #[test]
     fn selection_uses_graphemes_and_double_width_terminal_cells() {
         let mut app = app();
         app.push_transcript("phi", "a界🙂e\u{301}z");
@@ -5341,7 +5650,7 @@ mod tests {
     }
 
     #[test]
-    fn one_cell_drag_selects_ascii_and_wide_graphemes() {
+    fn adjacent_cell_drag_selects_one_ascii_or_wide_grapheme() {
         let mut ascii = app();
         ascii.push_transcript("phi", "abc");
         let mut terminal = Terminal::new(TestBackend::new(20, 10)).unwrap();
@@ -5424,20 +5733,31 @@ mod tests {
             None
         );
 
-        for _ in 0..16 {
-            let viewport = app.selection_viewport.unwrap();
-            assert_eq!(
-                app.on_mouse(mouse(
-                    MouseEventKind::Drag(MouseButton::Left),
-                    viewport.area.x + 10,
-                    viewport.screen_row + viewport.rows as u16,
-                )),
-                None
-            );
+        let viewport = app.selection_viewport.unwrap();
+        assert_eq!(
+            app.on_mouse(mouse(
+                MouseEventKind::Drag(MouseButton::Left),
+                viewport.area.x + 10,
+                viewport.screen_row + viewport.rows as u16,
+            )),
+            None
+        );
+        for _ in 0..100 {
+            app.on_tick();
             terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            if app
+                .selection
+                .is_some_and(|selection| selection.edge_scroll.is_none())
+            {
+                break;
+            }
         }
 
         assert!(app.scroll > 0);
+        assert!(
+            app.selection
+                .is_some_and(|selection| selection.edge_scroll.is_none())
+        );
         let viewport = app.selection_viewport.unwrap();
         let selection = app
             .on_mouse(mouse(
@@ -5467,20 +5787,31 @@ mod tests {
             None
         );
 
-        for _ in 0..16 {
-            let viewport = app.selection_viewport.unwrap();
-            assert_eq!(
-                app.on_mouse(mouse(
-                    MouseEventKind::Drag(MouseButton::Left),
-                    viewport.area.x + 2,
-                    viewport.screen_row,
-                )),
-                None
-            );
+        let viewport = app.selection_viewport.unwrap();
+        assert_eq!(
+            app.on_mouse(mouse(
+                MouseEventKind::Drag(MouseButton::Left),
+                viewport.area.x + 2,
+                viewport.screen_row,
+            )),
+            None
+        );
+        for _ in 0..100 {
+            app.on_tick();
             terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            if app
+                .selection
+                .is_some_and(|selection| selection.edge_scroll.is_none())
+            {
+                break;
+            }
         }
 
         assert!(app.scroll < initial_scroll);
+        assert!(
+            app.selection
+                .is_some_and(|selection| selection.edge_scroll.is_none())
+        );
         let viewport = app.selection_viewport.unwrap();
         let selection = app
             .on_mouse(mouse(
@@ -5492,6 +5823,128 @@ mod tests {
         assert!(selection.text.ends_with("block39"), "{}", selection.text);
         assert!(selection.text.contains("block34"), "{}", selection.text);
         assert!(selection.text.lines().count() > 5, "{}", selection.text);
+    }
+
+    #[test]
+    fn edge_auto_scroll_stops_when_the_pointer_leaves_or_releases() {
+        let mut app = app();
+        for index in 0..30 {
+            app.push_transcript("phi", format!("block{index:02}"));
+        }
+        app.follow = false;
+        app.scroll = 0;
+        let mut terminal = Terminal::new(TestBackend::new(20, 8)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let first = copy_row(&app, "block00");
+        let (column, row) = screen_point(&app, first, 2);
+        app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), column, row));
+        let viewport = app.selection_viewport.unwrap();
+        app.on_mouse(mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            viewport.area.x + 8,
+            viewport.screen_row + viewport.rows as u16,
+        ));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+
+        let viewport = app.selection_viewport.unwrap();
+        app.on_mouse(mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            viewport.area.x + 8,
+            viewport.screen_row + 1,
+        ));
+        let after_leave = app.scroll;
+        app.on_tick();
+        assert_eq!(app.scroll, after_leave);
+
+        let viewport = app.selection_viewport.unwrap();
+        app.on_mouse(mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            viewport.area.x + 8,
+            viewport.screen_row + viewport.rows as u16,
+        ));
+        let viewport = app.selection_viewport.unwrap();
+        app.on_mouse(mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            viewport.area.x + 8,
+            viewport.screen_row + viewport.rows as u16 - 1,
+        ));
+        let after_release = app.scroll;
+        app.on_tick();
+        assert_eq!(app.scroll, after_release);
+    }
+
+    #[test]
+    fn reset_and_resumed_history_clear_transcript_selection() {
+        let mut app = app();
+        app.push_transcript("phi", "old transcript");
+        let mut terminal = Terminal::new(TestBackend::new(24, 10)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let row = copy_row(&app, "old transcript");
+        let (column, screen_row) = screen_point(&app, row, 2);
+        app.on_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            column,
+            screen_row,
+        ));
+        app.on_mouse(mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            column + 1,
+            screen_row,
+        ));
+        assert!(app.selection.is_some());
+
+        app.reset_chat_state();
+        assert!(app.selection.is_none());
+
+        app.push_transcript("phi", "temporary transcript");
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let row = copy_row(&app, "temporary transcript");
+        let (column, screen_row) = screen_point(&app, row, 2);
+        app.on_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            column,
+            screen_row,
+        ));
+        app.on_mouse(mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            column + 1,
+            screen_row,
+        ));
+        app.history_hydrated = false;
+        app.restore_history(vec![serde_json::json!({
+            "kind": "message",
+            "role": "assistant",
+            "content": "resumed transcript"
+        })]);
+        assert!(app.selection.is_none());
+    }
+
+    #[test]
+    fn mid_drag_line_count_change_clears_selection_during_cache_sync() {
+        let mut app = app();
+        app.push_transcript("phi", "one line");
+        let mut terminal = Terminal::new(TestBackend::new(24, 10)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let row = copy_row(&app, "one line");
+        let (column, screen_row) = screen_point(&app, row, 2);
+        app.on_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            column,
+            screen_row,
+        ));
+        app.on_mouse(mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            column + 1,
+            screen_row,
+        ));
+        assert!(app.selection.is_some_and(|selection| selection.dragging));
+
+        app.transcript[0].1 = "one line\n\nsecond line".into();
+        app.transcript_cache[0] = None;
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+
+        assert!(app.selection.is_none());
+        assert!(transcript_copy_line_count(&app) > 1);
     }
 
     #[test]
@@ -5606,9 +6059,11 @@ mod tests {
                 row: last,
                 column: usize::MAX,
             },
+            width: 80,
             dragging: false,
             drag_occurred: true,
             edge_scroll: None,
+            mouse_column: 0,
             mouse_row: 0,
         });
 

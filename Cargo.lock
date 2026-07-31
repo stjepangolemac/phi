@@ -1895,6 +1895,7 @@ dependencies = [
  "crossterm",
  "futures-util",
  "phi-runtime",
+ "pulldown-cmark",
  "ratatui",
  "serde_json",
  "throbber-widgets-tui",

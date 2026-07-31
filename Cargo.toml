@@ -27,6 +27,7 @@ ratatui = "0.30"
 futures-util = "0.3"
 include_dir = "0.7"
 libc = "0.2"
+pulldown-cmark = "0.13.4"
 tempfile = "3"
 tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "signal", "sync", "time"] }
 tokio-util = "0.7"
