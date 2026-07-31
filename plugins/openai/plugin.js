@@ -387,7 +387,7 @@ export function computeTools() {
       type: "function",
       name: "compute",
       description:
-        "Run inline or saved orchestration JavaScript in a fresh isolate. Supply exactly one of code or path, optionally with JSON-compatible input. Set detachAfterMs to detach caller waiting without stopping the computation. Set inspect to retain the completed job handle and invocation manifest for targeted output retrieval.",
+        "Run inline or saved orchestration JavaScript in a fresh isolate. Supply exactly one of code or path, optionally with JSON-compatible input. Set detachAfterMs to detach caller waiting without stopping the computation. Set inspect on a foreground call to return its completed job handle and invocation manifest for targeted output retrieval.",
       strict: false,
       parameters: {
         type: "object",

@@ -89,7 +89,9 @@ Deno.test("provider exposes exactly the compute lifecycle tools", () => {
   if (compute.parameters.required !== undefined) {
     throw new Error("compute source exclusivity must be enforced by core");
   }
-  for (const property of ["code", "path", "input", "detachAfterMs", "inspect"]) {
+  for (
+    const property of ["code", "path", "input", "detachAfterMs", "inspect"]
+  ) {
     if (!(property in compute.parameters.properties)) {
       throw new Error("compute schema missing " + property);
     }

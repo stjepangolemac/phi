@@ -32,6 +32,8 @@ mod composer;
 
 use composer::Composer;
 
+const MAX_CLIPBOARD_TEXT_BYTES: usize = 64 * 1024;
+
 #[derive(Clone)]
 struct PhiMarkdown;
 
@@ -168,7 +170,15 @@ struct TranscriptSelection {
     anchor: SelectionPoint,
     head: SelectionPoint,
     dragging: bool,
-    dragged: bool,
+    drag_occurred: bool,
+    edge_scroll: Option<EdgeScroll>,
+    mouse_row: u16,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EdgeScroll {
+    Up,
+    Down,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -183,15 +193,21 @@ struct SelectionViewport {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CopyBreak {
     None,
-    Hard,
+    Hard(usize),
     Block,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 struct CopyLine {
     column: usize,
     text: Option<String>,
     break_after: CopyBreak,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct ClipboardSelection {
+    text: String,
+    truncated: bool,
 }
 
 impl CopyLine {
@@ -540,6 +556,7 @@ impl App {
 • **Delete:** `Backspace/Delete`; `Alt+Backspace` by word; `Ctrl+U` or `Cmd+Backspace` to line start.\n\
 • **History:** `Up/Down` at the first/last composer row.\n\
 • **Scroll:** `Shift+Up/Down`, `PageUp/PageDown`, or mouse wheel.\n\
+• **Copy transcript:** drag with the left mouse button. Release to copy up to 64 KiB through OSC 52; the terminal must allow clipboard writes and multiplexers must pass them through.\n\
 • **Commands:** type `/`, then use `Up/Down` and `Enter`.\n\
 • **Cancel:** `Ctrl+C` cancels an active turn and its detached jobs; `Esc` removes queued input before cancelling the turn. `Ctrl+C` quits when idle.\n\
 • **Picker:** `Up/Down`, `Enter` to select, `Esc` to cancel.\n\n\
@@ -1366,7 +1383,7 @@ impl App {
         self.follow = false;
     }
 
-    fn on_mouse(&mut self, event: MouseEvent) -> Option<String> {
+    fn on_mouse(&mut self, event: MouseEvent) -> Option<ClipboardSelection> {
         match event.kind {
             MouseEventKind::ScrollUp => self.scroll_up(3),
             MouseEventKind::ScrollDown => self.scroll_down(3),
@@ -1377,16 +1394,18 @@ impl App {
                             anchor: point,
                             head: point,
                             dragging: true,
-                            dragged: false,
+                            drag_occurred: false,
+                            edge_scroll: None,
+                            mouse_row: event.row,
                         });
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                if self.selection.is_some()
-                    && let Some(point) = self.selection_point(event.column, event.row, true)
+                let dragging = self.selection.is_some_and(|selection| selection.dragging);
+                if dragging
+                    && let Some(point) = self.drag_selection_point(event.column, event.row)
                     && let Some(selection) = &mut self.selection
-                    && selection.dragging
                 {
-                    selection.dragged |= selection.head != point;
+                    selection.drag_occurred = true;
                     selection.head = point;
                 }
             }
@@ -1396,14 +1415,15 @@ impl App {
                     && let Some(selection) = &mut self.selection
                     && selection.dragging
                 {
-                    selection.dragged |= selection.anchor != point;
                     selection.head = point;
                     selection.dragging = false;
-                    if !selection.dragged {
+                    if !selection.drag_occurred {
                         self.selection = None;
                         return None;
                     }
-                    return self.selected_text().filter(|text| !text.is_empty());
+                    return self
+                        .selected_text()
+                        .filter(|selection| !selection.text.is_empty());
                 }
             }
             _ => {}
@@ -1438,50 +1458,140 @@ impl App {
         })
     }
 
-    fn selected_text(&self) -> Option<String> {
+    fn drag_selection_point(&mut self, column: u16, row: u16) -> Option<SelectionPoint> {
+        let viewport = self.selection_viewport?;
+        if viewport.rows == 0 || viewport.width == 0 {
+            return None;
+        }
+        let last_screen_row = viewport.screen_row + viewport.rows as u16 - 1;
+        let (edge_scroll, previous_mouse_row) = self
+            .selection
+            .map(|selection| (selection.edge_scroll, selection.mouse_row))?;
+        let scroll_up = row <= viewport.screen_row
+            && viewport.first_row > 0
+            && (edge_scroll == Some(EdgeScroll::Up) || row < previous_mouse_row);
+        if scroll_up {
+            let requested = usize::from(viewport.screen_row - row) + 1;
+            let target = viewport.first_row.saturating_sub(requested);
+            let moved = viewport.first_row - target;
+            self.scroll = self.scroll.saturating_sub(moved);
+            self.follow = false;
+            if let Some(current) = &mut self.selection_viewport {
+                current.first_row = target;
+            }
+            if let Some(selection) = &mut self.selection {
+                selection.edge_scroll = Some(EdgeScroll::Up);
+                selection.mouse_row = row;
+            }
+            return self.selection_point(column, viewport.screen_row, true);
+        }
+        let max_first = transcript_copy_line_count(self).saturating_sub(viewport.rows);
+        let scroll_down = row >= last_screen_row
+            && viewport.first_row < max_first
+            && (edge_scroll == Some(EdgeScroll::Down) || row > previous_mouse_row);
+        if scroll_down {
+            let requested = usize::from(row - last_screen_row) + 1;
+            let target = viewport.first_row.saturating_add(requested).min(max_first);
+            let moved = target - viewport.first_row;
+            self.scroll = self.scroll.saturating_add(moved);
+            self.follow = false;
+            if let Some(current) = &mut self.selection_viewport {
+                current.first_row = target;
+            }
+            if let Some(selection) = &mut self.selection {
+                selection.edge_scroll = Some(EdgeScroll::Down);
+                selection.mouse_row = row;
+            }
+            return self.selection_point(column, last_screen_row, true);
+        }
+        if let Some(selection) = &mut self.selection {
+            selection.edge_scroll = None;
+            selection.mouse_row = row;
+        }
+        self.selection_point(column, row, true)
+    }
+
+    fn selected_text(&self) -> Option<ClipboardSelection> {
         let selection = self.selection?;
         let (start, end) = if selection.anchor <= selection.head {
             (selection.anchor, selection.head)
         } else {
             (selection.head, selection.anchor)
         };
-        let lines = transcript_copy_lines(self);
-        if start.row >= lines.len() {
+        let line_count = transcript_copy_line_count(self);
+        if start.row >= line_count {
             return None;
         }
         let end = SelectionPoint {
-            row: end.row.min(lines.len() - 1),
+            row: end.row.min(line_count - 1),
             column: end.column,
         };
         let mut output = String::new();
         let mut started = false;
         let mut pending_newlines = 0;
-        for (row, line) in lines.iter().enumerate().take(end.row + 1).skip(start.row) {
+        for row in start.row..=end.row {
+            let Some(line) = transcript_copy_line(self, row) else {
+                continue;
+            };
             let first_column = if row == start.row { start.column } else { 0 };
             let last_column = if row == end.row {
                 end.column
             } else {
                 usize::MAX
             };
-            if let Some((text, touched)) = copy_line_slice(line, first_column, last_column)
-                && touched
-            {
-                if started && pending_newlines > 0 {
-                    output.extend(std::iter::repeat_n('\n', pending_newlines));
+            if let Some(text) = line.text.as_deref() {
+                let mut touched =
+                    text.is_empty() && first_column <= line.column && line.column <= last_column;
+                let mut column = line.column;
+                for grapheme in text.graphemes(true) {
+                    let grapheme_end = column.saturating_add(UnicodeWidthStr::width(grapheme));
+                    if column <= last_column && grapheme_end > first_column {
+                        if !started {
+                            started = true;
+                        }
+                        if pending_newlines > MAX_CLIPBOARD_TEXT_BYTES - output.len() {
+                            return Some(ClipboardSelection {
+                                text: output,
+                                truncated: true,
+                            });
+                        }
+                        output.extend(std::iter::repeat_n('\n', pending_newlines));
+                        pending_newlines = 0;
+                        if grapheme.len() > MAX_CLIPBOARD_TEXT_BYTES - output.len() {
+                            return Some(ClipboardSelection {
+                                text: output,
+                                truncated: true,
+                            });
+                        }
+                        output.push_str(grapheme);
+                        touched = true;
+                    }
+                    column = grapheme_end;
                 }
-                pending_newlines = 0;
-                started = true;
-                output.push_str(&text);
+                if touched && !started {
+                    if pending_newlines > MAX_CLIPBOARD_TEXT_BYTES - output.len() {
+                        return Some(ClipboardSelection {
+                            text: output,
+                            truncated: true,
+                        });
+                    }
+                    output.extend(std::iter::repeat_n('\n', pending_newlines));
+                    pending_newlines = 0;
+                    started = true;
+                }
             }
             if row < end.row && started {
                 match line.break_after {
                     CopyBreak::None => {}
-                    CopyBreak::Hard => pending_newlines += 1,
+                    CopyBreak::Hard(count) => pending_newlines += count,
                     CopyBreak::Block => pending_newlines = pending_newlines.max(1),
                 }
             }
         }
-        started.then_some(output)
+        started.then_some(ClipboardSelection {
+            text: output,
+            truncated: false,
+        })
     }
 
     fn on_key(&mut self, key: KeyEvent) {
@@ -1729,8 +1839,12 @@ async fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> R
                 match event.transpose()? {
                     Some(Event::Key(key)) if key.is_press() => app.on_key(key),
                     Some(Event::Mouse(mouse)) => {
-                        if let Some(text) = app.on_mouse(mouse) {
-                            write_terminal_clipboard(&mut std::io::stdout(), &text)?;
+                        if let Some(selection) = app.on_mouse(mouse) {
+                            copy_selection_to_terminal(
+                                app,
+                                &mut std::io::stdout(),
+                                &selection,
+                            );
                         }
                     },
                     Some(Event::Resize(_, _)) => {},
@@ -1768,8 +1882,26 @@ async fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> R
 }
 
 fn write_terminal_clipboard(writer: &mut impl Write, text: &str) -> io::Result<()> {
+    if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "clipboard selection exceeds the OSC 52 payload limit",
+        ));
+    }
     write!(writer, "\x1b]52;c;{}\x07", BASE64.encode(text))?;
     writer.flush()
+}
+
+fn copy_selection_to_terminal(
+    app: &mut App,
+    writer: &mut impl Write,
+    selection: &ClipboardSelection,
+) {
+    app.status = match write_terminal_clipboard(writer, &selection.text) {
+        Ok(()) if selection.truncated => "copied up to 64 KiB; selection was larger".into(),
+        Ok(()) => "copied selection".into(),
+        Err(_) => "copy failed; check terminal OSC 52 support".into(),
+    };
 }
 
 async fn next_command(
@@ -2466,40 +2598,34 @@ fn transcript_text(app: &mut App, width: usize) -> ratatui::text::Text<'static> 
     ratatui::text::Text::from(transcript_window(app, &live_tail, 0, height))
 }
 
-fn transcript_copy_lines(app: &App) -> Vec<CopyLine> {
-    let mut lines = Vec::new();
-    for block in app
-        .transcript_cache
-        .iter()
-        .filter_map(Option::as_ref)
-        .chain(app.current_model_cache.as_ref().map(|cache| &cache.block))
-    {
-        lines.extend(block.copy_lines.iter().cloned());
-    }
-    let width = app.selection_viewport.map_or(0, |viewport| viewport.width);
-    let live_rows = live_transcript_tail(app, width).len();
-    lines.extend(std::iter::repeat_with(CopyLine::ui).take(live_rows));
-    lines
+fn transcript_copy_line_count(app: &App) -> usize {
+    cached_transcript_height(app) + cached_live_model_height(app)
 }
 
-fn copy_line_slice(line: &CopyLine, first: usize, last: usize) -> Option<(String, bool)> {
-    let text = line.text.as_deref()?;
-    if text.is_empty() {
-        return Some((String::new(), first <= line.column && line.column <= last));
-    }
-    let mut selected = String::new();
-    let mut column = line.column;
-    let mut touched = false;
-    for grapheme in text.graphemes(true) {
-        let width = UnicodeWidthStr::width(grapheme);
-        let end = column.saturating_add(width);
-        if column <= last && end > first {
-            selected.push_str(grapheme);
-            touched = true;
+fn transcript_copy_line(app: &App, row: usize) -> Option<&CopyLine> {
+    let block_index = app
+        .transcript_offsets
+        .partition_point(|block_end| *block_end <= row);
+    if let Some(block) = app
+        .transcript_cache
+        .get(block_index)
+        .and_then(Option::as_ref)
+    {
+        let block_start = block_index
+            .checked_sub(1)
+            .and_then(|index| app.transcript_offsets.get(index))
+            .copied()
+            .unwrap_or_default();
+        if let Some(line) = block.copy_lines.get(row.saturating_sub(block_start)) {
+            return Some(line);
         }
-        column = end;
     }
-    Some((selected, touched))
+    let live_row = row.checked_sub(cached_transcript_height(app))?;
+    app.current_model_cache
+        .as_ref()?
+        .block
+        .copy_lines
+        .get(live_row)
 }
 
 fn selected_column_ranges(line: &CopyLine, first: usize, last: usize) -> Vec<(usize, usize)> {
@@ -2536,20 +2662,17 @@ fn highlight_transcript_selection(frame: &mut Frame, app: &App) {
     } else {
         (selection.head, selection.anchor)
     };
-    let lines = transcript_copy_lines(app);
     let visible_end = viewport.first_row + viewport.rows;
     let first_row = start.row.max(viewport.first_row);
     let last_row = end.row.min(visible_end.saturating_sub(1));
-    if first_row > last_row || first_row >= lines.len() {
+    if first_row > last_row || first_row >= transcript_copy_line_count(app) {
         return;
     }
     let style = Style::default().add_modifier(Modifier::REVERSED);
-    for (row, line) in lines
-        .iter()
-        .enumerate()
-        .take(last_row.min(lines.len() - 1) + 1)
-        .skip(first_row)
-    {
+    for row in first_row..=last_row.min(transcript_copy_line_count(app) - 1) {
+        let Some(line) = transcript_copy_line(app, row) else {
+            continue;
+        };
         let first_column = if row == start.row { start.column } else { 0 };
         let last_column = if row == end.row {
             end.column
@@ -2651,7 +2774,7 @@ fn push_message(
     };
     let content_width = width.saturating_sub(2).max(1);
     let mut first = true;
-    let mut copy_lines = Vec::new();
+    let mut copy_lines: Vec<CopyLine> = Vec::new();
     for content_line in content.split('\n') {
         let wrapped_lines = wrap_line(content_line, content_width);
         let wrapped_count = wrapped_lines.len();
@@ -2673,7 +2796,7 @@ fn push_message(
             ));
             let mut copy_line = CopyLine::content(2, wrapped);
             if index + 1 == wrapped_count {
-                copy_line.break_after = CopyBreak::Hard;
+                copy_line.break_after = CopyBreak::Hard(1);
             }
             copy_lines.push(copy_line);
             first = false;
@@ -2797,6 +2920,49 @@ struct MarkdownBlockStyle {
     vertical_inset: usize,
 }
 
+#[derive(Clone, Copy)]
+enum FenceCopyBoundary {
+    Open(Option<usize>),
+    Close(Option<usize>),
+}
+
+fn fence_copy_boundaries(content: &str) -> Vec<FenceCopyBoundary> {
+    let source_lines = content.split('\n').collect::<Vec<_>>();
+    let mut in_code = false;
+    let mut boundaries = Vec::new();
+    for (index, line) in source_lines.iter().enumerate() {
+        if !line.trim_start().starts_with("```") {
+            continue;
+        }
+        if in_code {
+            let blank_lines = source_lines[index + 1..]
+                .iter()
+                .take_while(|line| line.trim().is_empty())
+                .count();
+            let has_following_content = source_lines[index + 1 + blank_lines..]
+                .iter()
+                .any(|line| !line.trim().is_empty() && !line.trim_start().starts_with("```"));
+            boundaries.push(FenceCopyBoundary::Close(
+                has_following_content.then_some(blank_lines + 1),
+            ));
+        } else {
+            let blank_lines = source_lines[..index]
+                .iter()
+                .rev()
+                .take_while(|line| line.trim().is_empty())
+                .count();
+            let has_preceding_content = source_lines[..index.saturating_sub(blank_lines)]
+                .iter()
+                .any(|line| !line.trim().is_empty() && !line.trim_start().starts_with("```"));
+            boundaries.push(FenceCopyBoundary::Open(
+                has_preceding_content.then_some(blank_lines + 1),
+            ));
+        }
+        in_code = !in_code;
+    }
+    boundaries
+}
+
 fn push_markdown_content(
     lines: &mut Vec<Line<'static>>,
     content: &str,
@@ -2804,7 +2970,7 @@ fn push_markdown_content(
     block: MarkdownBlockStyle,
 ) -> Vec<CopyLine> {
     let content_start = lines.len();
-    let mut copy_lines = Vec::new();
+    let mut copy_lines: Vec<CopyLine> = Vec::new();
     let code_padding = block.code_inset;
     let options = tui_markdown::Options::new(PhiMarkdown);
     let markdown = tui_markdown::from_str_with_options(content, &options);
@@ -2815,6 +2981,8 @@ fn push_markdown_content(
     let mut list_item_indents = Vec::new();
     let mut continuation_hints = list_continuation_hints(content).into_iter().peekable();
     let mut previous_was_blank = false;
+    let mut fence_boundaries = fence_copy_boundaries(content).into_iter();
+    let mut suppress_post_fence_blanks = false;
     let mut markdown_lines = markdown.lines.into_iter().peekable();
     while let Some(mut line) = markdown_lines.next() {
         let marker_text = line.to_string();
@@ -2831,8 +2999,20 @@ fn push_markdown_content(
         let plain = line.to_string();
         if plain.trim_start().starts_with("```") {
             if in_code {
+                let boundary = fence_boundaries.next();
+                if let Some(FenceCopyBoundary::Close(Some(newlines))) = boundary
+                    && let Some(last) = copy_lines.iter_mut().rev().find(|line| {
+                        line.text
+                            .as_deref()
+                            .is_some_and(|text| !text.trim().is_empty())
+                    })
+                {
+                    last.break_after = CopyBreak::Hard(newlines);
+                }
                 in_code = false;
+                suppress_post_fence_blanks = true;
             } else {
+                let boundary = fence_boundaries.next();
                 // tui-markdown inserts one blank line before every non-leading
                 // fence. Replace that renderer-owned padding with our single
                 // intentional prose/code separator, while leaving any blank
@@ -2844,6 +3024,22 @@ fn push_markdown_content(
                     lines.pop();
                     copy_lines.pop();
                 }
+                for copy_line in copy_lines.iter_mut().rev().take_while(|line| {
+                    line.text
+                        .as_deref()
+                        .is_some_and(|text| text.trim().is_empty())
+                }) {
+                    *copy_line = CopyLine::ui();
+                }
+                if let Some(FenceCopyBoundary::Open(Some(newlines))) = boundary
+                    && let Some(last) = copy_lines.iter_mut().rev().find(|line| {
+                        line.text
+                            .as_deref()
+                            .is_some_and(|text| !text.trim().is_empty())
+                    })
+                {
+                    last.break_after = CopyBreak::Hard(newlines);
+                }
                 if !lines.is_empty() {
                     lines.push(Line::styled(
                         " ".repeat(width),
@@ -2852,8 +3048,13 @@ fn push_markdown_content(
                     copy_lines.push(CopyLine::ui());
                 }
                 in_code = true;
+                suppress_post_fence_blanks = false;
             }
             continue;
+        }
+        let renderer_fence_padding = suppress_post_fence_blanks && plain.trim().is_empty();
+        if !plain.trim().is_empty() {
+            suppress_post_fence_blanks = false;
         }
         let list_marker = (!in_code).then(|| list_marker(&plain)).flatten();
         let continuation_depth = if !in_code && previous_was_blank {
@@ -2977,9 +3178,13 @@ fn push_markdown_content(
                 spans.push(Span::styled(" ".repeat(width.saturating_sub(used)), style));
             }
             lines.push(Line::from(spans).style(line_style));
-            let mut copy_line = CopyLine::content(copy_column, copy_text);
-            if wrap_index + 1 == wrapped_count {
-                copy_line.break_after = CopyBreak::Hard;
+            let mut copy_line = if renderer_fence_padding {
+                CopyLine::ui()
+            } else {
+                CopyLine::content(copy_column, copy_text)
+            };
+            if wrap_index + 1 == wrapped_count && copy_line.text.is_some() {
+                copy_line.break_after = CopyBreak::Hard(1);
             }
             copy_lines.push(copy_line);
         }
@@ -3165,17 +3370,17 @@ fn wrap_styled_line(line: &Line<'_>, width: usize) -> Vec<Line<'static>> {
     let mut used = 0;
     for span in &line.spans {
         let mut segment = String::new();
-        for character in span.content.chars() {
-            let character_width = character.width().unwrap_or_default();
-            if used + character_width > width && used > 0 {
+        for grapheme in span.content.graphemes(true) {
+            let grapheme_width = UnicodeWidthStr::width(grapheme);
+            if used + grapheme_width > width && used > 0 {
                 if !segment.is_empty() {
                     spans.push(Span::styled(std::mem::take(&mut segment), span.style));
                 }
                 output.push(Line::from(std::mem::take(&mut spans)).style(line.style));
                 used = 0;
             }
-            segment.push(character);
-            used += character_width;
+            segment.push_str(grapheme);
+            used += grapheme_width;
         }
         if !segment.is_empty() {
             spans.push(Span::styled(segment, span.style));
@@ -3210,11 +3415,11 @@ fn push_tool(lines: &mut Vec<Line<'static>>, content: &str, width: usize) -> Vec
     }
     if let Some(output) = output {
         if let Some(command) = copy_lines.last_mut() {
-            command.break_after = CopyBreak::Hard;
+            command.break_after = CopyBreak::Hard(1);
         }
         lines.push(Line::styled(String::new(), output_style));
         let mut blank = CopyLine::content(2, String::new());
-        blank.break_after = CopyBreak::Hard;
+        blank.break_after = CopyBreak::Hard(1);
         copy_lines.push(blank);
         let output_lines = output
             .split('\n')
@@ -3226,7 +3431,7 @@ fn push_tool(lines: &mut Vec<Line<'static>>, content: &str, width: usize) -> Vec
             lines.push(Line::styled(format!("{prefix}{output}"), output_style));
             let mut copy_line = CopyLine::content(4, output.clone());
             if index + 1 < output_count {
-                copy_line.break_after = CopyBreak::Hard;
+                copy_line.break_after = CopyBreak::Hard(1);
             }
             copy_lines.push(copy_line);
         }
@@ -3253,7 +3458,7 @@ fn push_actions(lines: &mut Vec<Line<'static>>, content: &str, width: usize) -> 
                 truncate_width(&format!("    {error}"), width),
                 Style::default().fg(Color::Red),
             ));
-            copy_lines.last_mut().expect("heading exists").break_after = CopyBreak::Hard;
+            copy_lines.last_mut().expect("heading exists").break_after = CopyBreak::Hard(1);
             copy_lines.push(CopyLine::content(
                 4,
                 truncate_width(error, width.saturating_sub(4)),
@@ -3275,7 +3480,7 @@ fn push_actions(lines: &mut Vec<Line<'static>>, content: &str, width: usize) -> 
                 Style::default().fg(Color::Rgb(165, 165, 160)),
             ),
         ]));
-        copy_lines.last_mut().expect("heading exists").break_after = CopyBreak::Hard;
+        copy_lines.last_mut().expect("heading exists").break_after = CopyBreak::Hard(1);
         copy_lines.push(CopyLine::content(
             4,
             truncate_width(detail, width.saturating_sub(4)),
@@ -3302,14 +3507,14 @@ fn wrap_line(line: &str, width: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut current = String::new();
     let mut current_width = 0;
-    for character in line.chars() {
-        let character_width = character.width().unwrap_or_default();
-        if current_width + character_width > width && !current.is_empty() {
+    for grapheme in line.graphemes(true) {
+        let grapheme_width = UnicodeWidthStr::width(grapheme);
+        if current_width + grapheme_width > width && !current.is_empty() {
             lines.push(std::mem::take(&mut current));
             current_width = 0;
         }
-        current.push(character);
-        current_width += character_width;
+        current.push_str(grapheme);
+        current_width += grapheme_width;
     }
     lines.push(current);
     lines
@@ -3569,9 +3774,10 @@ mod tests {
     }
 
     fn copy_row(app: &App, text: &str) -> usize {
-        transcript_copy_lines(app)
-            .iter()
-            .position(|line| line.text.as_deref() == Some(text))
+        (0..transcript_copy_line_count(app))
+            .find(|row| {
+                transcript_copy_line(app, *row).and_then(|line| line.text.as_deref()) == Some(text)
+            })
             .unwrap_or_else(|| panic!("missing copy row {text:?}"))
     }
 
@@ -3603,12 +3809,15 @@ mod tests {
             )),
             None
         );
-        app.on_mouse(mouse(
-            MouseEventKind::Up(MouseButton::Left),
-            end_column,
-            end_row,
-        ))
-        .expect("copied selection")
+        let selection = app
+            .on_mouse(mouse(
+                MouseEventKind::Up(MouseButton::Left),
+                end_column,
+                end_row,
+            ))
+            .expect("copied selection");
+        assert!(!selection.truncated);
+        selection.text
     }
 
     #[test]
@@ -5097,6 +5306,30 @@ mod tests {
     }
 
     #[test]
+    fn fenced_code_copy_uses_source_blank_lines_instead_of_renderer_padding() {
+        for (content, expected) in [
+            ("before\n```text\ncode\n```\nafter", "before\ncode\nafter"),
+            (
+                "before\n\n```text\ncode\n```\n\nafter",
+                "before\n\ncode\n\nafter",
+            ),
+        ] {
+            let mut app = app();
+            app.push_transcript("phi", content);
+            let mut terminal = Terminal::new(TestBackend::new(30, 14)).unwrap();
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let before = copy_row(&app, "before");
+            let after = copy_row(&app, "after");
+
+            assert_eq!(
+                drag_selection(&mut app, (before, 2), (after, 6)),
+                expected,
+                "copying {content:?}"
+            );
+        }
+    }
+
+    #[test]
     fn selection_uses_graphemes_and_double_width_terminal_cells() {
         let mut app = app();
         app.push_transcript("phi", "a界🙂e\u{301}z");
@@ -5105,6 +5338,38 @@ mod tests {
         let row = copy_row(&app, "a界🙂e\u{301}z");
 
         assert_eq!(drag_selection(&mut app, (row, 4), (row, 7)), "界🙂e\u{301}");
+    }
+
+    #[test]
+    fn one_cell_drag_selects_ascii_and_wide_graphemes() {
+        let mut ascii = app();
+        ascii.push_transcript("phi", "abc");
+        let mut terminal = Terminal::new(TestBackend::new(20, 10)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut ascii)).unwrap();
+        let row = copy_row(&ascii, "abc");
+        assert_eq!(drag_selection(&mut ascii, (row, 4), (row, 4)), "c");
+
+        let mut wide = app();
+        wide.push_transcript("phi", "a👩‍💻b");
+        terminal.draw(|frame| draw(frame, &mut wide)).unwrap();
+        let row = copy_row(&wide, "a👩‍💻b");
+        assert_eq!(drag_selection(&mut wide, (row, 4), (row, 4)), "👩‍💻");
+    }
+
+    #[test]
+    fn wrapping_preserves_extended_grapheme_clusters_at_narrow_widths() {
+        for (text, width, expected) in [
+            ("👩‍💻x", 1, vec!["👩‍💻", "x"]),
+            ("🇺🇸x", 1, vec!["🇺🇸", "x"]),
+            ("e\u{301}x", 1, vec!["e\u{301}", "x"]),
+        ] {
+            assert_eq!(wrap_line(text, width), expected, "wrapping {text:?}");
+            let styled = wrap_styled_line(&Line::styled(text, Style::default()), width)
+                .into_iter()
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(styled, expected, "styled wrapping {text:?}");
+        }
     }
 
     #[test]
@@ -5126,19 +5391,107 @@ mod tests {
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
 
         let viewport = app.selection_viewport.unwrap();
-        let lines = transcript_copy_lines(&app);
         let row = (viewport.first_row..viewport.first_row + viewport.rows)
             .find(|row| {
-                lines[*row]
+                transcript_copy_line(&app, *row)
+                    .expect("visible copy line")
                     .text
                     .as_ref()
                     .is_some_and(|text| !text.is_empty())
             })
             .expect("visible transcript content");
-        let line = lines[row].text.as_deref().unwrap();
-        let column = lines[row].column;
-        let end = column + UnicodeWidthStr::width(line) - 1;
+        let copy_line = transcript_copy_line(&app, row).unwrap();
+        let line = copy_line.text.as_deref().unwrap().to_owned();
+        let column = copy_line.column;
+        let end = column + UnicodeWidthStr::width(line.as_str()) - 1;
         assert_eq!(drag_selection(&mut app, (row, column), (row, end)), line);
+    }
+
+    #[test]
+    fn dragging_past_viewport_edge_auto_scrolls_across_blocks() {
+        let mut app = app();
+        for index in 0..40 {
+            app.push_transcript("phi", format!("block{index:02}"));
+        }
+        app.follow = false;
+        app.scroll = 0;
+        let mut terminal = Terminal::new(TestBackend::new(20, 8)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let first = copy_row(&app, "block00");
+        let (column, row) = screen_point(&app, first, 2);
+        assert_eq!(
+            app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), column, row,)),
+            None
+        );
+
+        for _ in 0..16 {
+            let viewport = app.selection_viewport.unwrap();
+            assert_eq!(
+                app.on_mouse(mouse(
+                    MouseEventKind::Drag(MouseButton::Left),
+                    viewport.area.x + 10,
+                    viewport.screen_row + viewport.rows as u16,
+                )),
+                None
+            );
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        }
+
+        assert!(app.scroll > 0);
+        let viewport = app.selection_viewport.unwrap();
+        let selection = app
+            .on_mouse(mouse(
+                MouseEventKind::Up(MouseButton::Left),
+                viewport.area.x + 10,
+                viewport.screen_row + viewport.rows as u16 - 1,
+            ))
+            .expect("auto-scrolled selection");
+        assert!(selection.text.starts_with("block00"), "{}", selection.text);
+        assert!(selection.text.contains("block05"), "{}", selection.text);
+        assert!(selection.text.lines().count() > 5, "{}", selection.text);
+    }
+
+    #[test]
+    fn dragging_at_top_edge_auto_scrolls_up_across_blocks() {
+        let mut app = app();
+        for index in 0..40 {
+            app.push_transcript("phi", format!("block{index:02}"));
+        }
+        let mut terminal = Terminal::new(TestBackend::new(20, 8)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let initial_scroll = app.scroll;
+        let last = copy_row(&app, "block39");
+        let (column, row) = screen_point(&app, last, 8);
+        assert_eq!(
+            app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), column, row)),
+            None
+        );
+
+        for _ in 0..16 {
+            let viewport = app.selection_viewport.unwrap();
+            assert_eq!(
+                app.on_mouse(mouse(
+                    MouseEventKind::Drag(MouseButton::Left),
+                    viewport.area.x + 2,
+                    viewport.screen_row,
+                )),
+                None
+            );
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        }
+
+        assert!(app.scroll < initial_scroll);
+        let viewport = app.selection_viewport.unwrap();
+        let selection = app
+            .on_mouse(mouse(
+                MouseEventKind::Up(MouseButton::Left),
+                viewport.area.x + 2,
+                viewport.screen_row,
+            ))
+            .expect("upward auto-scrolled selection");
+        assert!(selection.text.ends_with("block39"), "{}", selection.text);
+        assert!(selection.text.contains("block34"), "{}", selection.text);
+        assert!(selection.text.lines().count() > 5, "{}", selection.text);
     }
 
     #[test]
@@ -5214,6 +5567,130 @@ mod tests {
         let mut output = Vec::new();
         write_terminal_clipboard(&mut output, "first\nsecond").unwrap();
         assert_eq!(output, b"\x1b]52;c;Zmlyc3QKc2Vjb25k\x07");
+    }
+
+    #[test]
+    fn clipboard_payload_limit_is_enforced_at_the_byte_boundary() {
+        let mut output = Vec::new();
+        write_terminal_clipboard(&mut output, &"a".repeat(MAX_CLIPBOARD_TEXT_BYTES)).unwrap();
+        assert!(output.len() > MAX_CLIPBOARD_TEXT_BYTES);
+
+        let error =
+            write_terminal_clipboard(&mut Vec::new(), &"a".repeat(MAX_CLIPBOARD_TEXT_BYTES + 1))
+                .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn oversized_selection_truncates_on_a_grapheme_boundary() {
+        let mut app = app();
+        app.push_transcript(
+            "phi",
+            format!("{}🙂z", "a".repeat(MAX_CLIPBOARD_TEXT_BYTES - 1)),
+        );
+        let _ = transcript_text(&mut app, 80);
+        let line_count = transcript_copy_line_count(&app);
+        let first = (0..line_count)
+            .find(|row| transcript_copy_line(&app, *row).is_some_and(|line| line.text.is_some()))
+            .unwrap();
+        let last = (0..line_count)
+            .rev()
+            .find(|row| transcript_copy_line(&app, *row).is_some_and(|line| line.text.is_some()))
+            .unwrap();
+        app.selection = Some(TranscriptSelection {
+            anchor: SelectionPoint {
+                row: first,
+                column: transcript_copy_line(&app, first).unwrap().column,
+            },
+            head: SelectionPoint {
+                row: last,
+                column: usize::MAX,
+            },
+            dragging: false,
+            drag_occurred: true,
+            edge_scroll: None,
+            mouse_row: 0,
+        });
+
+        let selection = app.selected_text().unwrap();
+        assert!(selection.truncated);
+        assert_eq!(selection.text.len(), MAX_CLIPBOARD_TEXT_BYTES - 1);
+        assert!(selection.text.chars().all(|character| character == 'a'));
+    }
+
+    #[test]
+    fn clipboard_write_failure_is_non_fatal_and_visible() {
+        struct FailingWriter;
+        impl Write for FailingWriter {
+            fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut app = app();
+        copy_selection_to_terminal(
+            &mut app,
+            &mut FailingWriter,
+            &ClipboardSelection {
+                text: "copy".into(),
+                truncated: false,
+            },
+        );
+        assert_eq!(app.status, "copy failed; check terminal OSC 52 support");
+
+        copy_selection_to_terminal(
+            &mut app,
+            &mut Vec::new(),
+            &ClipboardSelection {
+                text: "copy".into(),
+                truncated: true,
+            },
+        );
+        assert_eq!(app.status, "copied up to 64 KiB; selection was larger");
+    }
+
+    #[test]
+    fn selected_redraw_does_not_rebuild_large_history() {
+        let mut app = app();
+        app.push_transcript(
+            "phi",
+            (0..4_000)
+                .map(|index| format!("history{index:04}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(24, 8)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let rendered = app.transcript_render_count;
+        let viewport = app.selection_viewport.unwrap();
+        let row = (viewport.first_row..viewport.first_row + viewport.rows)
+            .find(|row| {
+                transcript_copy_line(&app, *row)
+                    .and_then(|line| line.text.as_deref())
+                    .is_some_and(|text| !text.is_empty())
+            })
+            .unwrap();
+        let copy_line = transcript_copy_line(&app, row).unwrap();
+        let column = copy_line.column;
+        let expected = copy_line
+            .text
+            .as_deref()
+            .unwrap()
+            .graphemes(true)
+            .next()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            drag_selection(&mut app, (row, column), (row, column)),
+            expected
+        );
+
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert_eq!(app.transcript_render_count, rendered);
     }
 
     #[test]
@@ -5348,6 +5825,9 @@ mod tests {
             "Send / steer",
             "History",
             "Scroll",
+            "Copy transcript",
+            "OSC 52",
+            "terminal must allow clipboard writes",
             "Queue next turn",
             "Cancel",
             "Picker",

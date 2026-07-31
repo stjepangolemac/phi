@@ -1836,24 +1836,22 @@ async fn wait_for_job(job: &ComputeJob, timeout: Option<Duration>) {
 
 async fn job_snapshot(job: &ComputeJob, output: Option<(String, u64, usize)>) -> Value {
     let state = job.state.lock().await;
-    let mut snapshot = base_job_snapshot(job, &state);
-    if let Some(result) = &state.result {
-        snapshot["result"] = result.clone();
-    }
-    if let Some(error) = &state.error {
-        snapshot["error"] = Value::String(error.clone());
-    }
     if let Some((id, requested_bytes, bytes)) = output {
         let Some(capability) = state.capabilities.iter().find(|value| value.id == id) else {
             return compute_error("capability_not_found", "unknown capability invocation");
         };
         let mut low = 0;
         let mut high = bytes;
-        let mut selected = capability_output_snapshot(&snapshot, capability, requested_bytes, 0);
+        let mut selected = capability_output_snapshot(job, &state, capability, requested_bytes, 0);
         while low <= high {
             let candidate_bytes = low + (high - low) / 2;
-            let candidate =
-                capability_output_snapshot(&snapshot, capability, requested_bytes, candidate_bytes);
+            let candidate = capability_output_snapshot(
+                job,
+                &state,
+                capability,
+                requested_bytes,
+                candidate_bytes,
+            );
             if serde_json::to_vec(&candidate)
                 .is_ok_and(|value| value.len() <= MAX_COMPUTE_OUTPUT_BYTES)
             {
@@ -1865,18 +1863,38 @@ async fn job_snapshot(job: &ComputeJob, output: Option<(String, u64, usize)>) ->
                 high = candidate_bytes - 1;
             }
         }
-        snapshot = selected;
+        return selected;
+    }
+    let mut snapshot = base_job_snapshot(job, &state);
+    if let Some(result) = &state.result {
+        snapshot["result"] = result.clone();
+    }
+    if let Some(error) = &state.error {
+        snapshot["error"] = Value::String(error.clone());
     }
     snapshot
 }
 
 fn capability_output_snapshot(
-    base: &Value,
+    job: &ComputeJob,
+    state: &ComputeJobState,
     capability: &CapabilityInvocation,
     requested_bytes: u64,
     selection_bytes: usize,
 ) -> Value {
-    let mut snapshot = base.clone();
+    let mut snapshot = json!({
+        "jobId": job.id,
+        "status": state.status.as_str(),
+        "capability": {
+            "id": capability.id,
+            "name": compact_utf8_bytes(&capability.name, MAX_CAPABILITY_METADATA_BYTES),
+            "label": compact_utf8_bytes(&capability.label, MAX_CAPABILITY_METADATA_BYTES),
+            "status": capability.status,
+            "durationMs": capability
+                .duration_ms
+                .unwrap_or_else(|| elapsed_ms(capability.started)),
+        },
+    });
     let mut remaining = selection_bytes;
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
@@ -4955,6 +4973,60 @@ export default {
     }
 
     #[tokio::test]
+    async fn targeted_output_omits_near_limit_result_and_unrelated_invocations() {
+        let mut selected = test_capability();
+        selected.id = "cap-selected".into();
+        push_capability_output(&mut selected, "stdout", &"o".repeat(60 * 1024));
+        let mut capabilities = (0..8)
+            .map(|index| CapabilityInvocation {
+                id: format!("cap-unrelated-{index}"),
+                name: "fixture.unrelated".into(),
+                label: format!("fixture.unrelated {index}"),
+                started: Instant::now(),
+                duration_ms: Some(1),
+                status: "completed",
+                output: VecDeque::new(),
+                output_bytes: 0,
+                overwritten: false,
+            })
+            .collect::<Vec<_>>();
+        capabilities.insert(3, selected);
+        let job = ComputeJob {
+            id: "compute-targeted".into(),
+            execution_id: "tool-targeted".into(),
+            started: Instant::now(),
+            cancellation: CancellationToken::new(),
+            state: Mutex::new(ComputeJobState {
+                status: ComputeStatus::Completed,
+                duration_ms: Some(1),
+                result: Some(json!("r".repeat(60 * 1024))),
+                error: None,
+                capabilities,
+            }),
+            changed: Notify::new(),
+        };
+
+        let snapshot = job_snapshot(
+            &job,
+            Some((
+                "cap-selected".into(),
+                MAX_REQUESTED_CAPABILITY_OUTPUT_BYTES as u64,
+                MAX_REQUESTED_CAPABILITY_OUTPUT_BYTES,
+            )),
+        )
+        .await;
+
+        assert_eq!(snapshot["jobId"], "compute-targeted");
+        assert_eq!(snapshot["status"], "completed");
+        assert_eq!(snapshot["capability"]["id"], "cap-selected");
+        assert!(snapshot.get("result").is_none());
+        assert!(snapshot.get("capabilities").is_none());
+        assert!(snapshot.get("capabilityCounts").is_none());
+        assert!(snapshot["output"]["selectedBytes"].as_u64().unwrap() >= 60 * 1024);
+        assert!(serde_json::to_vec(&snapshot).unwrap().len() <= MAX_COMPUTE_OUTPUT_BYTES);
+    }
+
+    #[tokio::test]
     async fn terminal_poll_envelope_and_active_metadata_are_hard_bounded() {
         let capabilities = (0..100)
             .map(|index| CapabilityInvocation {
@@ -5042,8 +5114,20 @@ export default {
         assert_snapshot_metadata_is_bounded(&immediate, "running", 100, 100, 36);
 
         let targeted = job_snapshot(&job, Some(("cap-99".into(), 4096, 4096))).await;
-        assert_snapshot_metadata_is_bounded(&targeted, "running", 100, 100, 36);
+        assert_eq!(targeted["jobId"], "compute-long-metadata");
+        assert_eq!(targeted["status"], "running");
+        assert_eq!(targeted["capability"]["id"], "cap-99");
+        assert!(
+            targeted["capability"]["name"].as_str().unwrap().len() <= MAX_CAPABILITY_METADATA_BYTES
+        );
+        assert!(
+            targeted["capability"]["label"].as_str().unwrap().len()
+                <= MAX_CAPABILITY_METADATA_BYTES
+        );
+        assert!(targeted.get("capabilities").is_none());
+        assert!(targeted.get("capabilityCounts").is_none());
         assert_eq!(targeted["output"]["stdout"], "targeted🙂output");
+        assert!(serde_json::to_vec(&targeted).unwrap().len() <= MAX_COMPUTE_OUTPUT_BYTES);
 
         {
             let mut state = job.state.lock().await;

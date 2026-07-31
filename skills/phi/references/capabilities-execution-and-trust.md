@@ -2,7 +2,7 @@
 
 Phi gives model code a restricted JavaScript async-function-body environment: no ambient module loader, Deno APIs, or `process` global. It reaches files, search, patches, processes, web search, and other services only through frozen configured capability globals. The generated catalog is authoritative for current availability.
 
-`compute` accepts inline JavaScript statements or a readable saved path plus JSON input. It is not shell syntax; use frozen `exec` only for a shell command. Relative paths resolve from the session working directory, not a saved script's directory. `phi.session()` reports active session identity, cwd, and selection.
+`compute` accepts inline JavaScript statements or a readable saved path plus JSON input. It is not shell syntax; use frozen `exec` only for a shell command. Relative paths resolve from the session working directory, not a saved script's directory. Set `inspect: true` on a foreground compute call when later targeted capability-output retrieval is needed. The completed envelope provides a stable job ID and bounded invocation manifest; a later `compute_poll` output request returns only the selected invocation and job status, not the computation result or unrelated invocations. `phi.session()` reports active session identity, cwd, and selection.
 
 Configured plugins are trusted local code with broad user-level filesystem, network, environment, and process access. Review source, origin, and credential behavior before enabling one. Capability arguments reach the local plugin; provider-visible capabilities can send them away under provider terms. Keep secrets and unnecessary sensitive data out of prompts and arguments unless explicitly authorized.
 
