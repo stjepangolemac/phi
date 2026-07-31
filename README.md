@@ -33,17 +33,26 @@ Phi currently supports macOS and Linux. It requires
 [ripgrep](https://github.com/BurntSushi/ripgrep) on `PATH`. The process
 capability also requires `/bin/sh`.
 
-Clone the repository and install with the committed dependency lockfile:
+Clone the repository and run the installer. It installs the binary with the
+committed dependency lockfile, then installs Phi's operator skill under
+`$PHI_HOME/skills/phi` (default: `~/.phi/skills/phi`):
 
 ```sh
 git clone https://github.com/stjepangolemac/phi.git
 cd phi
-cargo install --path crates/phi-cli --locked --force
+./install.sh
 phi doctor
 ```
 
+The installer updates a skill that it previously managed. It refuses to replace
+a different, user-managed `phi` skill. Move that skill aside or use
+`./install.sh --force-skill` when replacement is intentional. Reinstalling
+replaces local changes inside a skill previously managed by the script. You can
+still install only the binary with
+`cargo install --path crates/phi-cli --locked --force`.
+
 This installs the commit currently checked out. To reproduce a specific
-installation, check out its full commit ID before running `cargo install`.
+installation, check out its full commit ID before running `./install.sh`.
 The repository pins Rust 1.92.0 in `rust-toolchain.toml`; rustup installs it
 when needed. Install Deno 2.9.3 and ripgrep with their platform instructions
 before running the commands above. Prebuilt Phi binaries are not published yet.
