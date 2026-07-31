@@ -3054,26 +3054,26 @@ fn markdown_parse_options() -> MarkdownOptions {
 
 fn source_code_blocks(content: &str) -> Vec<SourceCodeBlock> {
     let source_lines = content.split('\n').collect::<Vec<_>>();
-    let mut current = None::<(String, std::ops::Range<usize>, Vec<String>)>;
+    let mut current = None::<(String, bool, std::ops::Range<usize>, Vec<String>)>;
     let mut blocks = Vec::new();
     for (event, range) in
         MarkdownParser::new_ext(content, markdown_parse_options()).into_offset_iter()
     {
         match event {
             MarkdownEvent::Start(MarkdownTag::CodeBlock(kind)) => {
-                let info = match kind {
-                    CodeBlockKind::Fenced(info) => info.into_string(),
-                    CodeBlockKind::Indented => String::new(),
+                let (info, indented) = match kind {
+                    CodeBlockKind::Fenced(info) => (info.into_string(), false),
+                    CodeBlockKind::Indented => (String::new(), true),
                 };
-                current = Some((info, range, Vec::new()));
+                current = Some((info, indented, range, Vec::new()));
             }
             MarkdownEvent::Text(text) => {
-                if let Some((_, _, events)) = &mut current {
+                if let Some((_, _, _, events)) = &mut current {
                     events.push(text.into_string());
                 }
             }
             MarkdownEvent::End(MarkdownTagEnd::CodeBlock) => {
-                let Some((info, range, events)) = current.take() else {
+                let Some((info, indented, range, events)) = current.take() else {
                     continue;
                 };
                 let first_line = content[..range.start]
@@ -3087,6 +3087,23 @@ fn source_code_blocks(content: &str) -> Vec<SourceCodeBlock> {
                 if range.end > range.start && content.as_bytes()[range.end - 1] == b'\n' {
                     last_line = last_line.saturating_sub(1);
                 }
+                // pulldown-cmark excludes terminal blank lines from indented
+                // blocks. Preserve only EOF rows that retain code indentation;
+                // ordinary trailing prose blanks remain outside the block.
+                let terminal_indented_blanks = if indented && !content.ends_with('\n') {
+                    let trailing_source = &source_lines[last_line.saturating_add(1)..];
+                    if trailing_source.iter().all(|line| {
+                        line.trim().is_empty()
+                            && (line.starts_with("    ") || line.starts_with('\t'))
+                    }) {
+                        trailing_source.len()
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                last_line += terminal_indented_blanks;
                 let blank_before = source_lines[..first_line]
                     .iter()
                     .rev()
@@ -3115,9 +3132,11 @@ fn source_code_blocks(content: &str) -> Vec<SourceCodeBlock> {
                     rendered_lines.extend(event_lines.map(str::to_owned));
                 }
                 let code = events.concat();
+                let mut code_lines = code.lines().map(str::to_owned).collect::<Vec<_>>();
+                code_lines.extend(std::iter::repeat_n(String::new(), terminal_indented_blanks));
                 blocks.push(SourceCodeBlock {
                     info,
-                    lines: code.lines().map(str::to_owned).collect(),
+                    lines: code_lines,
                     rendered_lines,
                     first_source_line: first_line,
                     last_source_line: last_line,
@@ -3214,6 +3233,7 @@ fn push_markdown_content(
     let mut continuation_hints = list_continuation_hints(content).into_iter().peekable();
     let mut previous_was_blank = false;
     let mut suppress_post_fence_blanks = false;
+    let mut last_source_row_is_blank_code = false;
     let mut markdown_lines = markdown.lines.into_iter().zip(markdown_roles).peekable();
     while let Some((mut line, line_role)) = markdown_lines.next() {
         let marker_text = line.to_string();
@@ -3244,6 +3264,7 @@ fn push_markdown_content(
                 continue;
             }
             MarkdownLineRole::CodeOpen(before_newlines) => {
+                last_source_row_is_blank_code = false;
                 // tui-markdown inserts one blank line before every non-leading
                 // code block. Replace that renderer-owned padding with our single
                 // intentional prose/code separator, while leaving any blank
@@ -3286,6 +3307,10 @@ fn push_markdown_content(
             MarkdownLineRole::Other => {}
         }
         let renderer_fence_padding = suppress_post_fence_blanks && plain.trim().is_empty();
+        if !renderer_fence_padding {
+            last_source_row_is_blank_code =
+                matches!(line_role, MarkdownLineRole::Code) && plain.trim().is_empty();
+        }
         if !plain.trim().is_empty() {
             suppress_post_fence_blanks = false;
         }
@@ -3468,7 +3493,10 @@ fn push_markdown_content(
         );
         copy_lines.extend(std::iter::repeat_with(CopyLine::ui).take(block.vertical_inset));
     }
+    // A selected empty code row contributes its own break. Other terminal
+    // content must not add a newline when selection continues into UI padding.
     if trailing_blank_lines == 0
+        && !last_source_row_is_blank_code
         && let Some(last) = copy_lines.iter_mut().rev().find(|line| line.text.is_some())
     {
         last.break_after = CopyBreak::None;
@@ -5620,6 +5648,51 @@ mod tests {
                 expected,
                 "copying {content:?}"
             );
+        }
+    }
+
+    #[test]
+    fn terminal_blank_code_rows_preserve_their_hard_break() {
+        let cases = [
+            ("```text\nalpha\n\n```", "alpha\n\n"),
+            ("~~~text\nalpha\n\n~~~", "alpha\n\n"),
+            ("````text\nalpha\n```\n\n````", "alpha\n```\n\n"),
+            ("    alpha\n    ", "alpha\n\n"),
+        ];
+        for (content, expected) in cases {
+            let mut app = app();
+            app.push_transcript("phi", content);
+            let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let alpha = copy_row(&app, "alpha");
+            let blank = (alpha + 1..transcript_copy_line_count(&app))
+                .find(|row| {
+                    transcript_copy_line(&app, *row).and_then(|line| line.text.as_deref())
+                        == Some("")
+                })
+                .unwrap_or_else(|| panic!("missing trailing blank code row for {content:?}"));
+
+            assert_eq!(
+                drag_selection(&mut app, (alpha, 2), (blank, 2)),
+                expected,
+                "copying {content:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_terminal_content_has_no_copy_break() {
+        for content in ["alpha", "```text\nalpha\n```"] {
+            let mut lines = Vec::new();
+            let copy_lines = push_message(&mut lines, "phi", content, 30);
+            let last = copy_lines
+                .iter()
+                .rev()
+                .find(|line| line.text.is_some())
+                .expect("content copy row");
+
+            assert_eq!(last.text.as_deref(), Some("alpha"), "mapping {content:?}");
+            assert_eq!(last.break_after, CopyBreak::None, "mapping {content:?}");
         }
     }
 
