@@ -1957,11 +1957,17 @@ fn copy_selection_to_terminal(
     writer: &mut impl Write,
     selection: &ClipboardSelection,
 ) {
-    app.status = match write_terminal_clipboard(writer, &selection.text) {
-        Ok(()) if selection.truncated => "copied up to 64 KiB; selection was larger".into(),
-        Ok(()) => "copied selection".into(),
-        Err(_) => "copy failed; check terminal OSC 52 support".into(),
-    };
+    match write_terminal_clipboard(writer, &selection.text) {
+        Ok(()) => {
+            app.clear_transcript_selection();
+            app.status = if selection.truncated {
+                "copied up to 64 KiB; selection was larger".into()
+            } else {
+                "copied selection".into()
+            };
+        }
+        Err(_) => app.status = "copy failed; check terminal OSC 52 support".into(),
+    }
 }
 
 async fn next_command(
@@ -6160,6 +6166,16 @@ mod tests {
         }
 
         let mut app = app();
+        app.selection = Some(TranscriptSelection {
+            anchor: SelectionPoint { row: 0, column: 0 },
+            head: SelectionPoint { row: 0, column: 4 },
+            width: 20,
+            dragging: false,
+            drag_occurred: true,
+            edge_scroll: None,
+            mouse_column: 4,
+            mouse_row: 0,
+        });
         copy_selection_to_terminal(
             &mut app,
             &mut FailingWriter,
@@ -6169,6 +6185,7 @@ mod tests {
             },
         );
         assert_eq!(app.status, "copy failed; check terminal OSC 52 support");
+        assert!(app.selection.is_some());
 
         copy_selection_to_terminal(
             &mut app,
@@ -6179,6 +6196,7 @@ mod tests {
             },
         );
         assert_eq!(app.status, "copied up to 64 KiB; selection was larger");
+        assert!(app.selection.is_none());
     }
 
     #[test]
