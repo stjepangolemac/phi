@@ -26,17 +26,27 @@ Rust owns the CLI, TUI, isolate lifecycle, cancellation, sessions, and durable e
 
 This ethos is also a design lens. A feature should help inference resolve genuine uncertainty, help code execute resolved intent more safely, or supply external access, persistence, enforcement, trust boundaries, or runtime guarantees that isolate JavaScript cannot provide. Avoid specialized workflow abstractions JavaScript already expresses adequately, especially when they move deterministic data processing back across the model boundary.
 
-## Install
+## Install from source
 
-Phi requires Rust and Deno on `PATH`.
+Phi currently supports macOS and Linux. It requires
+[rustup](https://rustup.rs/), Deno 2.9.3, and
+[ripgrep](https://github.com/BurntSushi/ripgrep) on `PATH`. The process
+capability also requires `/bin/sh`.
+
+Clone the repository and install with the committed dependency lockfile:
 
 ```sh
-brew install deno
-cargo install --path crates/phi-cli --force
+git clone https://github.com/stjepangolemac/phi.git
+cd phi
+cargo install --path crates/phi-cli --locked --force
 phi doctor
 ```
 
-When Deno is absent, Phi reports the corresponding `brew install deno` command.
+This installs the commit currently checked out. To reproduce a specific
+installation, check out its full commit ID before running `cargo install`.
+The repository pins Rust 1.88.0 in `rust-toolchain.toml`; rustup installs it
+when needed. Install Deno 2.9.3 and ripgrep with their platform instructions
+before running the commands above. Prebuilt Phi binaries are not published yet.
 
 ## Run
 
@@ -264,10 +274,11 @@ PHI_LOG=~/.phi/phi.jsonl PHI_RUNTIME_EVENTS=1 phi
 
 ```sh
 phi check-config
-cargo fmt --all
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo run -p phi-runtime --example code_mode_benchmark
-cargo install --path crates/phi-cli --force
+cargo fmt --all -- --check
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo run --locked -p phi-runtime --example code_mode_benchmark
+deno test -A plugins/skills/plugin.test.js tests/openai_plugin_test.js tests/process_plugin_test.js
+cargo install --path crates/phi-cli --locked --force
 phi run "Read README.md and Cargo.toml concurrently and return their first lines."
 ```
