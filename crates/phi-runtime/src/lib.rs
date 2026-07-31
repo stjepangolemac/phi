@@ -169,13 +169,17 @@ pub enum RuntimeEvent {
         duration_ms: u64,
         error: Option<String>,
     },
+    /// Adds `job_id` to the run's set of unmatched detached computations.
     ComputeDetached {
         job_id: String,
         execution_id: String,
     },
+    /// Removes `job_id` from the run's set of unmatched detached computations.
     ComputeCompleted {
         job_id: String,
     },
+    /// Ends one assistant response. This ends the run only when no detached
+    /// computation IDs remain unmatched.
     Finished {
         content: String,
     },
@@ -978,63 +982,71 @@ async fn run_inner(
                 }
                 continue;
             }
-            send(
-                events,
-                RuntimeEvent::ActivityChanged {
-                    activity: "ready".into(),
-                },
-            )?;
+            if detached_jobs.is_empty() {
+                send(
+                    events,
+                    RuntimeEvent::ActivityChanged {
+                        activity: "ready".into(),
+                    },
+                )?;
+                send(
+                    events,
+                    RuntimeEvent::Finished {
+                        content: provider.output,
+                    },
+                )?;
+                return Ok(());
+            }
             send(
                 events,
                 RuntimeEvent::Finished {
                     content: provider.output,
                 },
             )?;
-            if detached_jobs.is_empty() {
-                return Ok(());
-            }
-            let mut deferred_steering = Vec::new();
             loop {
-                tokio::select! {
+                let wake = tokio::select! {
                     _ = cancellation.cancelled() => bail!("cancelled"),
-                    messages = steering.recv() => {
-                        let Some(messages) = messages else {
-                            return Ok(());
-                        };
-                        if messages.is_empty() {
-                            continue;
-                        }
-                        // There is no active model/tool boundary to steer while we
-                        // wait for a background job. Keep the messages visibly
-                        // queued and inject them with the completion continuation.
-                        deferred_steering.extend(messages);
+                    completed = compute_done_rx.recv() => DetachedWake::Completion(completed),
+                    messages = steering.recv() => DetachedWake::Steering(messages),
+                };
+                let batch = drain_detached_inputs(wake, &mut compute_done_rx, &mut steering);
+                let mut resume = false;
+                for job_id in batch.completed {
+                    if detached_jobs.remove(&job_id) {
+                        send(
+                            events,
+                            RuntimeEvent::ComputeCompleted {
+                                job_id: job_id.clone(),
+                            },
+                        )?;
+                        state.messages.push(compute_completion_message(&job_id));
+                        resume = true;
                     }
-                    completed = compute_done_rx.recv() => {
-                        let Some(job_id) = completed else { return Ok(()); };
-                        if detached_jobs.remove(&job_id) {
-                            send(events, RuntimeEvent::ComputeCompleted { job_id: job_id.clone() })?;
-                            if !deferred_steering.is_empty() {
-                                send(
-                                    events,
-                                    RuntimeEvent::QueuedMessagesInjected {
-                                        contents: deferred_steering.clone(),
-                                    },
-                                )?;
-                                for content in deferred_steering.drain(..) {
-                                    append_user_message(&session, &mut state, events, content)?;
-                                }
-                            }
-                            state.messages.push(compute_completion_message(&job_id));
-                            session.save_state(&serde_json::to_string(&state)?)?;
-                            send(
-                                events,
-                                RuntimeEvent::ActivityChanged {
-                                    activity: "working".into(),
-                                },
-                            )?;
-                            break;
-                        }
+                }
+                if !batch.steering.is_empty() {
+                    send(
+                        events,
+                        RuntimeEvent::QueuedMessagesInjected {
+                            contents: batch.steering.clone(),
+                        },
+                    )?;
+                    for content in batch.steering {
+                        append_user_message_without_save(&session, &mut state, events, content)?;
                     }
+                    resume = true;
+                }
+                if resume {
+                    session.save_state(&serde_json::to_string(&state)?)?;
+                    send(
+                        events,
+                        RuntimeEvent::ActivityChanged {
+                            activity: "working".into(),
+                        },
+                    )?;
+                    break;
+                }
+                if batch.channel_closed {
+                    return Ok(());
                 }
             }
             continue;
@@ -1904,7 +1916,51 @@ fn compute_completion_message(job_id: &str) -> Value {
         "content": format!("Compute job {job_id} reached a terminal state. Call compute_poll with its jobId.") })
 }
 
+enum DetachedWake {
+    Completion(Option<String>),
+    Steering(Option<Vec<String>>),
+}
+
+#[derive(Default)]
+struct DetachedInputs {
+    completed: Vec<String>,
+    steering: Vec<String>,
+    channel_closed: bool,
+}
+
+fn drain_detached_inputs(
+    wake: DetachedWake,
+    completed: &mut mpsc::UnboundedReceiver<String>,
+    steering: &mut mpsc::UnboundedReceiver<Vec<String>>,
+) -> DetachedInputs {
+    let mut batch = DetachedInputs::default();
+    match wake {
+        DetachedWake::Completion(Some(job_id)) => batch.completed.push(job_id),
+        DetachedWake::Steering(Some(messages)) => batch.steering.extend(messages),
+        DetachedWake::Completion(None) | DetachedWake::Steering(None) => {
+            batch.channel_closed = true;
+        }
+    }
+    while let Ok(job_id) = completed.try_recv() {
+        batch.completed.push(job_id);
+    }
+    while let Ok(messages) = steering.try_recv() {
+        batch.steering.extend(messages);
+    }
+    batch
+}
+
 fn append_user_message(
+    session: &phi_core::session::Session,
+    state: &mut SessionState,
+    events: &mpsc::UnboundedSender<RuntimeEvent>,
+    content: String,
+) -> Result<()> {
+    append_user_message_without_save(session, state, events, content)?;
+    session.save_state(&serde_json::to_string(state)?)
+}
+
+fn append_user_message_without_save(
     session: &phi_core::session::Session,
     state: &mut SessionState,
     events: &mpsc::UnboundedSender<RuntimeEvent>,
@@ -1918,7 +1974,7 @@ fn append_user_message(
     state
         .messages
         .push(json!({ "kind": "message", "role": "user", "content": content }));
-    session.save_state(&serde_json::to_string(state)?)
+    Ok(())
 }
 
 fn drain_steering(receiver: &mut mpsc::UnboundedReceiver<Vec<String>>) -> Vec<String> {
@@ -3155,6 +3211,28 @@ export default {
             messages: [],
           };
         }
+        if (prompt === "runtime-detached-steering") {
+          if (results.length === 0) return {
+            toolCalls: [{ callId: "detach-steering", name: "compute", arguments: JSON.stringify({
+              code: "return await fixture.read({delayMs: 2000});", detachAfterMs: 0,
+            }) }], messages: [],
+          };
+          const completion = params.messages.some((message) =>
+            message.kind === "notification" && message.name === "compute.completed"
+          );
+          const guidance = params.messages.some((message) =>
+            message.role === "user" && message.content === "resume before completion"
+          );
+          return {
+            output: completion
+              ? "completion handled after steering"
+              : guidance
+                ? "steering resumed before completion"
+                : "waiting for detached compute",
+            turnComplete: true,
+            messages: [],
+          };
+        }
         if (results.length === 0) {
           return {
             toolCalls: [{ callId: "first", name: "compute", arguments: JSON.stringify({ code: "return await fixture.read();" }) }],
@@ -3264,6 +3342,13 @@ export default {
         }
     }
 
+    async fn isolate_top_level_runtime() -> tokio::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let guard = LOCK.get_or_init(|| Mutex::new(())).lock().await;
+        *host_slot().lock().await = None;
+        guard
+    }
+
     async fn take_events_and_drop(
         mut handle: Handle,
         ready: impl Fn(&RuntimeEvent) -> bool,
@@ -3292,6 +3377,172 @@ export default {
         .expect("dropped Handle did not terminate its runtime and event channel");
     }
 
+    #[test]
+    fn detached_input_batches_drain_completions_and_fifo_steering_once() {
+        for completion_woke in [true, false] {
+            let (completed_tx, mut completed_rx) = mpsc::unbounded_channel();
+            let (steering_tx, mut steering_rx) = mpsc::unbounded_channel();
+            let wake = if completion_woke {
+                completed_tx.send("job-2".into()).unwrap();
+                steering_tx.send(vec!["guide-1".into()]).unwrap();
+                steering_tx
+                    .send(vec!["guide-2".into(), "guide-3".into()])
+                    .unwrap();
+                DetachedWake::Completion(Some("job-1".into()))
+            } else {
+                completed_tx.send("job-1".into()).unwrap();
+                completed_tx.send("job-2".into()).unwrap();
+                steering_tx
+                    .send(vec!["guide-2".into(), "guide-3".into()])
+                    .unwrap();
+                DetachedWake::Steering(Some(vec!["guide-1".into()]))
+            };
+
+            let batch = drain_detached_inputs(wake, &mut completed_rx, &mut steering_rx);
+
+            assert_eq!(batch.completed, ["job-1", "job-2"]);
+            assert_eq!(batch.steering, ["guide-1", "guide-2", "guide-3"]);
+            assert!(!batch.channel_closed);
+            assert!(completed_rx.try_recv().is_err());
+            assert!(steering_rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn detached_runtime_resumes_on_steering_and_is_ready_only_at_terminal_finished() {
+        let _runtime = isolate_top_level_runtime().await;
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let cwd = tempfile::tempdir().unwrap();
+                let (home, fixture_host, _) = child_test_host(cwd.path()).await;
+                drop(fixture_host);
+                let options = runtime_test_options(&home, cwd.path());
+                let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+                let (steering_tx, steering_rx) = mpsc::unbounded_channel();
+                let cancellation = CancellationToken::new();
+                let run_cancellation = cancellation.clone();
+                let running = tokio::task::spawn_local(async move {
+                    run(
+                        options,
+                        vec!["runtime-detached-steering".into()],
+                        &events_tx,
+                        steering_rx,
+                        &run_cancellation,
+                    )
+                    .await
+                });
+                let mut events = Vec::new();
+
+                loop {
+                    let event = tokio::time::timeout(Duration::from_secs(4), events_rx.recv())
+                        .await
+                        .expect("runtime did not reach detached wait")
+                        .expect("runtime stopped before detached wait");
+                    let waiting = matches!(
+                        &event,
+                        RuntimeEvent::Finished { content }
+                            if content == "waiting for detached compute"
+                    );
+                    events.push(event);
+                    if waiting {
+                        break;
+                    }
+                }
+                assert!(
+                    events
+                        .iter()
+                        .any(|event| matches!(event, RuntimeEvent::ComputeDetached { .. }))
+                );
+                assert!(!events.iter().any(|event| matches!(
+                    event,
+                    RuntimeEvent::ActivityChanged { activity } if activity == "ready"
+                )));
+
+                steering_tx
+                    .send(vec!["resume before completion".into()])
+                    .unwrap();
+                loop {
+                    let event = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+                        .await
+                        .expect("steering did not resume generation before compute completion")
+                        .expect("runtime stopped after steering");
+                    assert!(!matches!(event, RuntimeEvent::ComputeCompleted { .. }));
+                    let resumed = matches!(
+                        &event,
+                        RuntimeEvent::Finished { content }
+                            if content == "steering resumed before completion"
+                    );
+                    events.push(event);
+                    if resumed {
+                        break;
+                    }
+                }
+
+                loop {
+                    let event = tokio::time::timeout(Duration::from_secs(4), events_rx.recv())
+                        .await
+                        .expect("runtime did not finish after compute completion")
+                        .expect("runtime stopped before terminal response");
+                    let terminal = matches!(
+                        &event,
+                        RuntimeEvent::Finished { content }
+                            if content == "completion handled after steering"
+                    );
+                    events.push(event);
+                    if terminal {
+                        break;
+                    }
+                }
+
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|event| matches!(event, RuntimeEvent::ComputeCompleted { .. }))
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|event| matches!(
+                            event,
+                            RuntimeEvent::QueuedMessagesInjected { contents }
+                                if contents == &["resume before completion"]
+                        ))
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|event| matches!(
+                            event,
+                            RuntimeEvent::UserMessage { content }
+                                if content == "resume before completion"
+                        ))
+                        .count(),
+                    1
+                );
+                let terminal = events.len() - 1;
+                assert!(matches!(
+                    &events[terminal - 1],
+                    RuntimeEvent::ActivityChanged { activity } if activity == "ready"
+                ));
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|event| matches!(
+                            event,
+                            RuntimeEvent::ActivityChanged { activity } if activity == "ready"
+                        ))
+                        .count(),
+                    1
+                );
+                running.await.unwrap().unwrap();
+            })
+            .await;
+    }
+
     fn process_is_alive(pid: u32) -> bool {
         std::process::Command::new("kill")
             .args(["-0", &pid.to_string()])
@@ -3303,6 +3554,7 @@ export default {
 
     #[tokio::test]
     async fn dropping_handle_cancels_infinite_javascript_and_closes_events() {
+        let _runtime = isolate_top_level_runtime().await;
         let cwd = tempfile::tempdir().unwrap();
         let (home, fixture_host, _) = child_test_host(cwd.path()).await;
         drop(fixture_host);
@@ -3320,6 +3572,7 @@ export default {
 
     #[tokio::test]
     async fn dropping_handle_kills_and_reaps_term_resistant_shell_tree() {
+        let _runtime = isolate_top_level_runtime().await;
         let cwd = tempfile::tempdir().unwrap();
         let parent_pid = cwd.path().join("parent.pid");
         let child_pid = cwd.path().join("child.pid");
@@ -3343,7 +3596,13 @@ export default {
                 }
                 tokio::select! {
                     event = handle.events.recv() => {
-                        event.expect("runtime stopped early");
+                        match event {
+                            Some(RuntimeEvent::Error { message }) => {
+                                panic!("runtime stopped before shell tree started: {message}");
+                            }
+                            Some(_) => {}
+                            None => panic!("runtime stopped before shell tree started"),
+                        }
                     }
                     _ = tokio::time::sleep(Duration::from_millis(10)) => {}
                 }

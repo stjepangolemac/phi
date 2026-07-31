@@ -471,7 +471,7 @@ impl App {
 • **History:** `Up/Down` at the first/last composer row.\n\
 • **Scroll:** `Shift+Up/Down`, `PageUp/PageDown`, or mouse wheel.\n\
 • **Commands:** type `/`, then use `Up/Down` and `Enter`.\n\
-• **Cancel:** `Ctrl+C` cancels an active turn; `Esc` removes queued input before cancelling the turn. `Ctrl+C` quits when idle.\n\
+• **Cancel:** `Ctrl+C` cancels an active turn and its detached jobs; `Esc` removes queued input before cancelling the turn. `Ctrl+C` quits when idle.\n\
 • **Picker:** `Up/Down`, `Enter` to select, `Esc` to cancel.\n\n\
 ## Token details\n\n\
 • Context: {context}\n\
@@ -979,17 +979,6 @@ impl App {
                     self.current_model_changed();
                 }
                 self.flush_model();
-                let elapsed = self
-                    .turn_started
-                    .take()
-                    .map_or(Duration::ZERO, |time| time.elapsed());
-                self.push_transcript(
-                    "turn_end",
-                    format!("Worked for {}", human_duration(elapsed)),
-                );
-                if self.compute_jobs.is_empty() {
-                    self.handle = None;
-                }
                 self.compaction_started = None;
                 self.tool_started.clear();
                 let detached = self
@@ -1002,18 +991,25 @@ impl App {
                 self.action_groups
                     .retain(|execution_id, _| detached.contains(execution_id));
                 self.final_response_rendered = false;
-                self.status = if self.compute_jobs.is_empty() {
-                    "ready".into()
-                } else {
-                    "waiting for compute jobs".into()
-                };
-                if self.handle.is_none() {
+                if self.compute_jobs.is_empty() {
+                    let elapsed = self
+                        .turn_started
+                        .take()
+                        .map_or(Duration::ZERO, |time| time.elapsed());
+                    self.push_transcript(
+                        "turn_end",
+                        format!("Worked for {}", human_duration(elapsed)),
+                    );
+                    self.handle = None;
+                    self.status = "ready".into();
                     if !self.steering_queue.is_empty() {
                         let messages = self.steering_queue.drain(..).collect();
                         self.start_messages(messages);
                     } else {
                         self.start_next_queued_turn();
                     }
+                } else {
+                    self.status = "waiting for compute jobs".into();
                 }
             }
             RuntimeEvent::Error { message } => {
@@ -2135,12 +2131,19 @@ fn live_transcript_tail(app: &App, width: usize) -> Vec<Line<'static>> {
     if let Some(turn_started) = app.turn_started
         && !actions_own_activity
     {
-        let (activity, started) = if app.status == "compacting" {
-            ("Compacting", app.compaction_started.unwrap_or(turn_started))
+        let label = if app.status == "compacting" {
+            format!(
+                "Compacting for {}",
+                human_duration(app.compaction_started.unwrap_or(turn_started).elapsed())
+            )
+        } else if app.status == "waiting for compute jobs" {
+            format!(
+                "Waiting for compute jobs · {}",
+                human_duration(turn_started.elapsed())
+            )
         } else {
-            ("Working", turn_started)
+            format!("Working for {}", human_duration(turn_started.elapsed()))
         };
-        let label = format!("{activity} for {}", human_duration(started.elapsed()));
         let kind = TranscriptBlockKind::Activity;
         push_block_separator(&mut lines, previous_kind, kind, width);
         lines.push(activity_indicator(&app.throbber_state, &label, width));
@@ -3543,9 +3546,12 @@ mod tests {
         assert!(app.action_groups.is_empty());
     }
 
-    #[test]
-    fn compute_completion_after_finished_keeps_handle_for_continuation() {
+    #[tokio::test]
+    async fn compute_completion_after_finished_keeps_the_original_turn_active() {
         let mut app = app();
+        app.handle = Some(phi_runtime::start(app.options.clone(), "work".into()));
+        let turn_started = Instant::now() - Duration::from_secs(2);
+        app.turn_started = Some(turn_started);
         app.on_runtime(RuntimeEvent::ComputeDetached {
             job_id: "compute-12345678".into(),
             execution_id: "compute-call".into(),
@@ -3554,7 +3560,31 @@ mod tests {
             content: "started it".into(),
         });
         assert_eq!(app.status, "waiting for compute jobs");
-        assert!(app.turn_started.is_none());
+        assert!(app.handle.is_some());
+        assert_eq!(app.turn_started, Some(turn_started));
+        assert_eq!(
+            app.transcript
+                .iter()
+                .filter(|(role, _)| role == "turn_end")
+                .count(),
+            0
+        );
+        assert!(
+            transcript_text(&mut app, 60)
+                .to_string()
+                .contains("Waiting for compute jobs · 2s")
+        );
+
+        app.composer.set("resume before completion".into());
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            app.steering_queue,
+            VecDeque::from(["resume before completion".into()])
+        );
+        app.on_runtime(RuntimeEvent::QueuedMessagesInjected {
+            contents: vec!["resume before completion".into()],
+        });
+        assert!(app.steering_queue.is_empty());
 
         app.on_runtime(RuntimeEvent::ComputeCompleted {
             job_id: "compute-12345678".into(),
@@ -3562,18 +3592,52 @@ mod tests {
 
         assert_eq!(app.status, "processing compute completion");
         assert!(app.compute_jobs.is_empty());
-        assert!(app.turn_started.is_none());
+        assert!(app.handle.is_some());
+        assert_eq!(app.turn_started, Some(turn_started));
 
         app.on_runtime(RuntimeEvent::ActivityChanged {
             activity: "working".into(),
         });
         assert_eq!(app.status, "working");
-        assert!(app.turn_started.is_some());
+        assert_eq!(app.turn_started, Some(turn_started));
         app.on_runtime(RuntimeEvent::Finished {
             content: "compute result handled".into(),
         });
         assert_eq!(app.status, "ready");
+        assert!(app.handle.is_none());
         assert!(app.turn_started.is_none());
+        assert_eq!(
+            app.transcript
+                .iter()
+                .filter(|(role, _)| role == "turn_end")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_waiting_turn_clears_detached_state_after_runtime_cleanup() {
+        let mut app = app();
+        app.handle = Some(phi_runtime::start(app.options.clone(), "work".into()));
+        app.turn_started = Some(Instant::now());
+        app.on_runtime(RuntimeEvent::ComputeDetached {
+            job_id: "job-1".into(),
+            execution_id: "compute-1".into(),
+        });
+
+        app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(app.status, "cancelling");
+        assert!(app.handle.is_some());
+        assert!(app.compute_jobs.contains("job-1"));
+
+        app.on_runtime(RuntimeEvent::Error {
+            message: "cancelled".into(),
+        });
+        assert!(app.handle.is_none());
+        assert!(app.compute_jobs.is_empty());
+        assert!(app.compute_executions.is_empty());
+        assert!(app.turn_started.is_none());
+        assert_eq!(app.status, "ready");
     }
 
     #[test]
