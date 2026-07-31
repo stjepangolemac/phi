@@ -1,13 +1,15 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    io::{self, Write},
     path::PathBuf,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::Result;
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use crossterm::event::{
     DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyModifiers,
-    KeyboardEnhancementFlags, MouseEventKind, PopKeyboardEnhancementFlags,
+    KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags,
     PushKeyboardEnhancementFlags,
 };
 use futures_util::{FutureExt, StreamExt, future::pending};
@@ -23,6 +25,7 @@ use ratatui::{
     widgets::{Block, Clear, Paragraph},
 };
 use throbber_widgets_tui::{BRAILLE_SIX, Throbber, ThrobberState};
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 mod composer;
@@ -137,6 +140,8 @@ struct App {
     follow: bool,
     transcript_cache: Vec<Option<RenderedTranscriptBlock>>,
     transcript_offsets: Vec<usize>,
+    selection: Option<TranscriptSelection>,
+    selection_viewport: Option<SelectionViewport>,
     #[cfg(test)]
     transcript_render_count: usize,
     #[cfg(test)]
@@ -149,6 +154,69 @@ struct RenderedTranscriptBlock {
     kind: TranscriptBlockKind,
     previous_kind: Option<TranscriptBlockKind>,
     lines: Vec<Line<'static>>,
+    copy_lines: Vec<CopyLine>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct SelectionPoint {
+    row: usize,
+    column: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct TranscriptSelection {
+    anchor: SelectionPoint,
+    head: SelectionPoint,
+    dragging: bool,
+    dragged: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SelectionViewport {
+    area: Rect,
+    screen_row: u16,
+    first_row: usize,
+    rows: usize,
+    width: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CopyBreak {
+    None,
+    Hard,
+    Block,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CopyLine {
+    column: usize,
+    text: Option<String>,
+    break_after: CopyBreak,
+}
+
+impl CopyLine {
+    fn content(column: usize, text: String) -> Self {
+        Self {
+            column,
+            text: Some(text),
+            break_after: CopyBreak::None,
+        }
+    }
+
+    fn ui() -> Self {
+        Self {
+            column: 0,
+            text: None,
+            break_after: CopyBreak::None,
+        }
+    }
+
+    fn boundary() -> Self {
+        Self {
+            break_after: CopyBreak::Block,
+            ..Self::ui()
+        }
+    }
 }
 
 struct ActionGroup {
@@ -263,6 +331,8 @@ impl App {
             follow: true,
             transcript_cache,
             transcript_offsets: Vec::new(),
+            selection: None,
+            selection_viewport: None,
             #[cfg(test)]
             transcript_render_count: 0,
             #[cfg(test)]
@@ -1296,12 +1366,122 @@ impl App {
         self.follow = false;
     }
 
-    fn on_mouse(&mut self, kind: MouseEventKind) {
-        match kind {
+    fn on_mouse(&mut self, event: MouseEvent) -> Option<String> {
+        match event.kind {
             MouseEventKind::ScrollUp => self.scroll_up(3),
             MouseEventKind::ScrollDown => self.scroll_down(3),
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.selection =
+                    self.selection_point(event.column, event.row, false)
+                        .map(|point| TranscriptSelection {
+                            anchor: point,
+                            head: point,
+                            dragging: true,
+                            dragged: false,
+                        });
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if self.selection.is_some()
+                    && let Some(point) = self.selection_point(event.column, event.row, true)
+                    && let Some(selection) = &mut self.selection
+                    && selection.dragging
+                {
+                    selection.dragged |= selection.head != point;
+                    selection.head = point;
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if self.selection.is_some()
+                    && let Some(point) = self.selection_point(event.column, event.row, true)
+                    && let Some(selection) = &mut self.selection
+                    && selection.dragging
+                {
+                    selection.dragged |= selection.anchor != point;
+                    selection.head = point;
+                    selection.dragging = false;
+                    if !selection.dragged {
+                        self.selection = None;
+                        return None;
+                    }
+                    return self.selected_text().filter(|text| !text.is_empty());
+                }
+            }
             _ => {}
         }
+        None
+    }
+
+    fn selection_point(&self, column: u16, row: u16, clamp: bool) -> Option<SelectionPoint> {
+        let viewport = self.selection_viewport?;
+        if viewport.rows == 0 || viewport.width == 0 {
+            return None;
+        }
+        let last_screen_row = viewport.screen_row + viewport.rows as u16 - 1;
+        let screen_row = if clamp {
+            row.clamp(viewport.screen_row, last_screen_row)
+        } else if (viewport.screen_row..=last_screen_row).contains(&row) {
+            row
+        } else {
+            return None;
+        };
+        let last_column = viewport.area.x + viewport.width as u16 - 1;
+        let screen_column = if clamp {
+            column.clamp(viewport.area.x, last_column)
+        } else if (viewport.area.x..=last_column).contains(&column) {
+            column
+        } else {
+            return None;
+        };
+        Some(SelectionPoint {
+            row: viewport.first_row + (screen_row - viewport.screen_row) as usize,
+            column: (screen_column - viewport.area.x) as usize,
+        })
+    }
+
+    fn selected_text(&self) -> Option<String> {
+        let selection = self.selection?;
+        let (start, end) = if selection.anchor <= selection.head {
+            (selection.anchor, selection.head)
+        } else {
+            (selection.head, selection.anchor)
+        };
+        let lines = transcript_copy_lines(self);
+        if start.row >= lines.len() {
+            return None;
+        }
+        let end = SelectionPoint {
+            row: end.row.min(lines.len() - 1),
+            column: end.column,
+        };
+        let mut output = String::new();
+        let mut started = false;
+        let mut pending_newlines = 0;
+        for (row, line) in lines.iter().enumerate().take(end.row + 1).skip(start.row) {
+            let first_column = if row == start.row { start.column } else { 0 };
+            let last_column = if row == end.row {
+                end.column
+            } else {
+                usize::MAX
+            };
+            if let Some((text, touched)) = copy_line_slice(line, first_column, last_column)
+                && touched
+            {
+                if started && pending_newlines > 0 {
+                    output.extend(std::iter::repeat_n('\n', pending_newlines));
+                }
+                pending_newlines = 0;
+                started = true;
+                output.push_str(&text);
+            }
+            if row < end.row && started {
+                match line.break_after {
+                    CopyBreak::None => {}
+                    CopyBreak::Hard => pending_newlines += 1,
+                    CopyBreak::Block => pending_newlines = pending_newlines.max(1),
+                }
+            }
+        }
+        started.then_some(output)
     }
 
     fn on_key(&mut self, key: KeyEvent) {
@@ -1548,7 +1728,11 @@ async fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> R
             event = input.next().fuse() => {
                 match event.transpose()? {
                     Some(Event::Key(key)) if key.is_press() => app.on_key(key),
-                    Some(Event::Mouse(mouse)) => app.on_mouse(mouse.kind),
+                    Some(Event::Mouse(mouse)) => {
+                        if let Some(text) = app.on_mouse(mouse) {
+                            write_terminal_clipboard(&mut std::io::stdout(), &text)?;
+                        }
+                    },
                     Some(Event::Resize(_, _)) => {},
                     Some(_) => {},
                     None => app.quit = true,
@@ -1581,6 +1765,11 @@ async fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> R
         }
     }
     Ok(())
+}
+
+fn write_terminal_clipboard(writer: &mut impl Write, text: &str) -> io::Result<()> {
+    write!(writer, "\x1b]52;c;{}\x07", BASE64.encode(text))?;
+    writer.flush()
 }
 
 async fn next_command(
@@ -1654,18 +1843,34 @@ fn draw_content(
     let viewport_end = viewport_start + area.height as usize;
     let visible_content_start = viewport_start.saturating_sub(padding);
     let visible_content_end = viewport_end.saturating_sub(padding).min(content_height);
+    if app
+        .selection_viewport
+        .is_some_and(|viewport| viewport.width != width)
+    {
+        app.selection = None;
+    }
+    app.selection_viewport = None;
     if visible_content_start < visible_content_end {
         let lines = transcript_window(app, &live_tail, visible_content_start, visible_content_end);
         let document_y = padding + visible_content_start;
+        let screen_row = area.y + (document_y - viewport_start) as u16;
+        app.selection_viewport = Some(SelectionViewport {
+            area,
+            screen_row,
+            first_row: visible_content_start,
+            rows: visible_content_end - visible_content_start,
+            width,
+        });
         frame.render_widget(
             Paragraph::new(lines),
             Rect {
                 x: area.x,
-                y: area.y + (document_y - viewport_start) as u16,
+                y: screen_row,
                 width: area.width,
                 height: (visible_content_end - visible_content_start) as u16,
             },
         );
+        highlight_transcript_selection(frame, app);
     }
 
     let composer_offset = transcript_height.saturating_sub(viewport_start);
@@ -2010,12 +2215,15 @@ fn sync_transcript_cache(app: &mut App, width: usize) {
         if stale {
             first_changed = Some(first_changed.map_or(index, |changed| changed.min(index)));
             let mut lines = Vec::new();
-            push_transcript_block(&mut lines, previous_kind, kind, role, content, width);
+            let copy_lines =
+                push_transcript_block(&mut lines, previous_kind, kind, role, content, width);
+            debug_assert_eq!(lines.len(), copy_lines.len());
             app.transcript_cache[index] = Some(RenderedTranscriptBlock {
                 width,
                 kind,
                 previous_kind,
                 lines,
+                copy_lines,
             });
             #[cfg(test)]
             {
@@ -2062,7 +2270,7 @@ fn sync_live_model_cache(app: &mut App, width: usize) {
         });
         if stale {
             let mut model_lines = Vec::new();
-            push_transcript_block(
+            let copy_lines = push_transcript_block(
                 &mut model_lines,
                 previous_kind,
                 TranscriptBlockKind::Assistant,
@@ -2077,6 +2285,7 @@ fn sync_live_model_cache(app: &mut App, width: usize) {
                     kind: TranscriptBlockKind::Assistant,
                     previous_kind,
                     lines: model_lines,
+                    copy_lines,
                 },
             });
             #[cfg(test)]
@@ -2257,6 +2466,110 @@ fn transcript_text(app: &mut App, width: usize) -> ratatui::text::Text<'static> 
     ratatui::text::Text::from(transcript_window(app, &live_tail, 0, height))
 }
 
+fn transcript_copy_lines(app: &App) -> Vec<CopyLine> {
+    let mut lines = Vec::new();
+    for block in app
+        .transcript_cache
+        .iter()
+        .filter_map(Option::as_ref)
+        .chain(app.current_model_cache.as_ref().map(|cache| &cache.block))
+    {
+        lines.extend(block.copy_lines.iter().cloned());
+    }
+    let width = app.selection_viewport.map_or(0, |viewport| viewport.width);
+    let live_rows = live_transcript_tail(app, width).len();
+    lines.extend(std::iter::repeat_with(CopyLine::ui).take(live_rows));
+    lines
+}
+
+fn copy_line_slice(line: &CopyLine, first: usize, last: usize) -> Option<(String, bool)> {
+    let text = line.text.as_deref()?;
+    if text.is_empty() {
+        return Some((String::new(), first <= line.column && line.column <= last));
+    }
+    let mut selected = String::new();
+    let mut column = line.column;
+    let mut touched = false;
+    for grapheme in text.graphemes(true) {
+        let width = UnicodeWidthStr::width(grapheme);
+        let end = column.saturating_add(width);
+        if column <= last && end > first {
+            selected.push_str(grapheme);
+            touched = true;
+        }
+        column = end;
+    }
+    Some((selected, touched))
+}
+
+fn selected_column_ranges(line: &CopyLine, first: usize, last: usize) -> Vec<(usize, usize)> {
+    let Some(text) = line.text.as_deref() else {
+        return Vec::new();
+    };
+    let mut ranges = Vec::new();
+    let mut column = line.column;
+    for grapheme in text.graphemes(true) {
+        let width = UnicodeWidthStr::width(grapheme);
+        let end = column.saturating_add(width);
+        if width > 0 && column <= last && end > first {
+            let start = column;
+            let selected_end = end;
+            if let Some((_, previous_end)) = ranges.last_mut()
+                && *previous_end == start
+            {
+                *previous_end = selected_end;
+            } else {
+                ranges.push((start, selected_end));
+            }
+        }
+        column = end;
+    }
+    ranges
+}
+
+fn highlight_transcript_selection(frame: &mut Frame, app: &App) {
+    let (Some(selection), Some(viewport)) = (app.selection, app.selection_viewport) else {
+        return;
+    };
+    let (start, end) = if selection.anchor <= selection.head {
+        (selection.anchor, selection.head)
+    } else {
+        (selection.head, selection.anchor)
+    };
+    let lines = transcript_copy_lines(app);
+    let visible_end = viewport.first_row + viewport.rows;
+    let first_row = start.row.max(viewport.first_row);
+    let last_row = end.row.min(visible_end.saturating_sub(1));
+    if first_row > last_row || first_row >= lines.len() {
+        return;
+    }
+    let style = Style::default().add_modifier(Modifier::REVERSED);
+    for (row, line) in lines
+        .iter()
+        .enumerate()
+        .take(last_row.min(lines.len() - 1) + 1)
+        .skip(first_row)
+    {
+        let first_column = if row == start.row { start.column } else { 0 };
+        let last_column = if row == end.row {
+            end.column
+        } else {
+            viewport.width.saturating_sub(1)
+        };
+        for (range_start, range_end) in selected_column_ranges(line, first_column, last_column) {
+            frame.buffer_mut().set_style(
+                Rect {
+                    x: viewport.area.x + range_start as u16,
+                    y: viewport.screen_row + (row - viewport.first_row) as u16,
+                    width: (range_end - range_start) as u16,
+                    height: 1,
+                },
+                style,
+            );
+        }
+    }
+}
+
 /// Transcript blocks always have exactly one blank line between them and no
 /// leading separator at the start of the document. Blank lines emitted while
 /// rendering a block are therefore meaningful internal content layout.
@@ -2286,44 +2599,50 @@ fn push_transcript_block(
     role: &str,
     content: &str,
     width: usize,
-) {
+) -> Vec<CopyLine> {
     let mut content_lines = Vec::new();
-    push_message(&mut content_lines, role, content, width);
+    let content_copy_lines = push_message(&mut content_lines, role, content, width);
+    debug_assert_eq!(content_lines.len(), content_copy_lines.len());
     if content_lines.is_empty() {
-        return;
+        return Vec::new();
     }
+    let separator_lines = transcript_separator_lines(previous, kind);
     push_block_separator(lines, previous, kind, width);
     lines.extend(content_lines);
+    let mut copy_lines = Vec::with_capacity(separator_lines + content_copy_lines.len());
+    copy_lines.extend(std::iter::repeat_with(CopyLine::boundary).take(separator_lines));
+    copy_lines.extend(content_copy_lines);
+    copy_lines
 }
 
-fn push_message(lines: &mut Vec<Line<'static>>, role: &str, content: &str, width: usize) {
+fn push_message(
+    lines: &mut Vec<Line<'static>>,
+    role: &str,
+    content: &str,
+    width: usize,
+) -> Vec<CopyLine> {
     if role == "turn_end" || role == "compaction_end" {
         lines.push(Line::raw(turn_divider(content, width)));
-        return;
+        return vec![CopyLine::ui()];
     }
     if role == "response_start" {
         lines.push(Line::raw(turn_divider("", width)));
-        return;
+        return vec![CopyLine::ui()];
     }
     if role == "tool" {
-        push_tool(lines, content, width);
-        return;
+        return push_tool(lines, content, width);
     }
     if role == "actions" {
-        push_actions(lines, content, width);
-        return;
+        return push_actions(lines, content, width);
     }
     if role == "reasoning_summary" {
-        push_reasoning_summary(lines, content, width);
-        return;
+        return push_reasoning_summary(lines, content, width);
     }
     if role == "commentary" {
-        push_commentary(lines, content, width);
-        return;
+        return push_commentary(lines, content, width);
     }
     if role == "you" || role == "phi" {
-        push_markdown(lines, role, content, width);
-        return;
+        return push_markdown(lines, role, content, width);
     }
     let style = match role {
         "note" => Style::default().fg(Color::DarkGray),
@@ -2332,8 +2651,11 @@ fn push_message(lines: &mut Vec<Line<'static>>, role: &str, content: &str, width
     };
     let content_width = width.saturating_sub(2).max(1);
     let mut first = true;
+    let mut copy_lines = Vec::new();
     for content_line in content.split('\n') {
-        for wrapped in wrap_line(content_line, content_width) {
+        let wrapped_lines = wrap_line(content_line, content_width);
+        let wrapped_count = wrapped_lines.len();
+        for (index, wrapped) in wrapped_lines.into_iter().enumerate() {
             let used = UnicodeWidthStr::width(wrapped.as_str()).min(content_width);
             let marker = if first && role == "you" {
                 "‣ "
@@ -2349,14 +2671,27 @@ fn push_message(lines: &mut Vec<Line<'static>>, role: &str, content: &str, width
                 ),
                 style,
             ));
+            let mut copy_line = CopyLine::content(2, wrapped);
+            if index + 1 == wrapped_count {
+                copy_line.break_after = CopyBreak::Hard;
+            }
+            copy_lines.push(copy_line);
             first = false;
         }
     }
+    if let Some(last) = copy_lines.last_mut() {
+        last.break_after = CopyBreak::None;
+    }
+    copy_lines
 }
 
-fn push_reasoning_summary(lines: &mut Vec<Line<'static>>, content: &str, width: usize) {
+fn push_reasoning_summary(
+    lines: &mut Vec<Line<'static>>,
+    content: &str,
+    width: usize,
+) -> Vec<CopyLine> {
     if content.trim().is_empty() {
-        return;
+        return Vec::new();
     }
     let content_style = Style::default()
         .fg(Color::Gray)
@@ -2374,12 +2709,12 @@ fn push_reasoning_summary(lines: &mut Vec<Line<'static>>, content: &str, width: 
             code_inset: 0,
             vertical_inset: 0,
         },
-    );
+    )
 }
 
-fn push_commentary(lines: &mut Vec<Line<'static>>, content: &str, width: usize) {
+fn push_commentary(lines: &mut Vec<Line<'static>>, content: &str, width: usize) -> Vec<CopyLine> {
     if content.trim().is_empty() {
-        return;
+        return Vec::new();
     }
     push_markdown_content(
         lines,
@@ -2394,7 +2729,7 @@ fn push_commentary(lines: &mut Vec<Line<'static>>, content: &str, width: usize) 
             code_inset: 0,
             vertical_inset: 0,
         },
-    );
+    )
 }
 
 fn activity_indicator(state: &ThrobberState, label: &str, width: usize) -> Line<'static> {
@@ -2421,9 +2756,14 @@ fn activity_indicator(state: &ThrobberState, label: &str, width: usize) -> Line<
     line
 }
 
-fn push_markdown(lines: &mut Vec<Line<'static>>, role: &str, content: &str, width: usize) {
+fn push_markdown(
+    lines: &mut Vec<Line<'static>>,
+    role: &str,
+    content: &str,
+    width: usize,
+) -> Vec<CopyLine> {
     if role == "phi" && content.trim().is_empty() {
-        return;
+        return Vec::new();
     }
     let block_style = if role == "you" {
         Style::default().bg(Color::Rgb(38, 40, 45))
@@ -2443,7 +2783,7 @@ fn push_markdown(lines: &mut Vec<Line<'static>>, role: &str, content: &str, widt
             code_inset: 0,
             vertical_inset: usize::from(role == "you"),
         },
-    );
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -2462,8 +2802,9 @@ fn push_markdown_content(
     content: &str,
     width: usize,
     block: MarkdownBlockStyle,
-) {
+) -> Vec<CopyLine> {
     let content_start = lines.len();
+    let mut copy_lines = Vec::new();
     let code_padding = block.code_inset;
     let options = tui_markdown::Options::new(PhiMarkdown);
     let markdown = tui_markdown::from_str_with_options(content, &options);
@@ -2501,12 +2842,14 @@ fn push_markdown_content(
                     .is_some_and(|line| line.to_string().trim().is_empty())
                 {
                     lines.pop();
+                    copy_lines.pop();
                 }
                 if !lines.is_empty() {
                     lines.push(Line::styled(
                         " ".repeat(width),
                         block.block.patch(block.base),
                     ));
+                    copy_lines.push(CopyLine::ui());
                 }
                 in_code = true;
             }
@@ -2541,7 +2884,9 @@ fn push_markdown_content(
         } else {
             (Line::default(), line)
         };
-        for (wrap_index, wrapped) in wrap_styled_line(&line, line_width).into_iter().enumerate() {
+        let wrapped_lines = wrap_styled_line(&line, line_width);
+        let wrapped_count = wrapped_lines.len();
+        for (wrap_index, wrapped) in wrapped_lines.into_iter().enumerate() {
             let has_content = !wrapped.to_string().trim().is_empty();
             let prefix = if let Some(marker) = hanging_list {
                 if has_content {
@@ -2584,6 +2929,13 @@ fn push_markdown_content(
             } else {
                 style
             };
+            let prefix_width = UnicodeWidthStr::width(prefix.as_str());
+            let mut copy_text = wrapped.to_string();
+            let mut copy_column = prefix_width + usize::from(in_code) * code_padding;
+            if hanging_list.is_some() && wrap_index == 0 {
+                copy_text.insert_str(0, &line_prefix.to_string());
+                copy_column = prefix_width;
+            }
             let mut spans = vec![Span::styled(prefix, prefix_style)];
             if hanging_list.is_some() && wrap_index == 0 {
                 spans.extend(line_prefix.spans.iter().map(|span| {
@@ -2625,6 +2977,11 @@ fn push_markdown_content(
                 spans.push(Span::styled(" ".repeat(width.saturating_sub(used)), style));
             }
             lines.push(Line::from(spans).style(line_style));
+            let mut copy_line = CopyLine::content(copy_column, copy_text);
+            if wrap_index + 1 == wrapped_count {
+                copy_line.break_after = CopyBreak::Hard;
+            }
+            copy_lines.push(copy_line);
         }
         if let Some(marker) = list_marker {
             list_markers += 1;
@@ -2640,6 +2997,7 @@ fn push_markdown_content(
             format!("{}{}", block.marker, " ".repeat(width.saturating_sub(2))),
             block.block.patch(block.base),
         ));
+        copy_lines.push(CopyLine::content(2, String::new()));
     }
     if lines.len() > content_start && block.vertical_inset > 0 {
         let padding = || Line::styled(" ".repeat(width), block.block.patch(block.base));
@@ -2648,7 +3006,17 @@ fn push_markdown_content(
             std::iter::repeat_with(padding).take(block.vertical_inset),
         );
         lines.extend(std::iter::repeat_with(padding).take(block.vertical_inset));
+        copy_lines.splice(
+            0..0,
+            std::iter::repeat_with(CopyLine::ui).take(block.vertical_inset),
+        );
+        copy_lines.extend(std::iter::repeat_with(CopyLine::ui).take(block.vertical_inset));
     }
+    if let Some(last) = copy_lines.iter_mut().rev().find(|line| line.text.is_some()) {
+        last.break_after = CopyBreak::None;
+    }
+    debug_assert_eq!(lines.len() - content_start, copy_lines.len());
+    copy_lines
 }
 
 #[derive(Clone, Copy)]
@@ -2819,12 +3187,13 @@ fn wrap_styled_line(line: &Line<'_>, width: usize) -> Vec<Line<'static>> {
     output
 }
 
-fn push_tool(lines: &mut Vec<Line<'static>>, content: &str, width: usize) {
+fn push_tool(lines: &mut Vec<Line<'static>>, content: &str, width: usize) -> Vec<CopyLine> {
     let command_style = Style::default().fg(Color::Rgb(190, 190, 185));
     let output_style = Style::default().fg(Color::Rgb(125, 125, 122));
     let (command, output) = content
         .split_once("\n\n")
         .map_or((content, None), |(command, output)| (command, Some(output)));
+    let mut copy_lines = Vec::new();
     for (index, command) in wrap_line(command, width.saturating_sub(2).max(1))
         .iter()
         .enumerate()
@@ -2837,21 +3206,35 @@ fn push_tool(lines: &mut Vec<Line<'static>>, content: &str, width: usize) {
         } else {
             lines.push(Line::styled(format!("  {command}"), command_style));
         }
+        copy_lines.push(CopyLine::content(2, command.clone()));
     }
     if let Some(output) = output {
+        if let Some(command) = copy_lines.last_mut() {
+            command.break_after = CopyBreak::Hard;
+        }
         lines.push(Line::styled(String::new(), output_style));
-        let output = output
+        let mut blank = CopyLine::content(2, String::new());
+        blank.break_after = CopyBreak::Hard;
+        copy_lines.push(blank);
+        let output_lines = output
             .split('\n')
             .map(|line| truncate_middle_width(line, width.saturating_sub(4).max(1)))
             .collect::<Vec<_>>();
-        for (index, output) in output.iter().enumerate() {
+        let output_count = output_lines.len();
+        for (index, output) in output_lines.iter().enumerate() {
             let prefix = if index == 0 { "  └ " } else { "    " };
             lines.push(Line::styled(format!("{prefix}{output}"), output_style));
+            let mut copy_line = CopyLine::content(4, output.clone());
+            if index + 1 < output_count {
+                copy_line.break_after = CopyBreak::Hard;
+            }
+            copy_lines.push(copy_line);
         }
     }
+    copy_lines
 }
 
-fn push_actions(lines: &mut Vec<Line<'static>>, content: &str, width: usize) {
+fn push_actions(lines: &mut Vec<Line<'static>>, content: &str, width: usize) -> Vec<CopyLine> {
     let mut content = content.lines();
     let heading = content.next().unwrap_or("Working");
     lines.push(Line::styled(
@@ -2860,11 +3243,20 @@ fn push_actions(lines: &mut Vec<Line<'static>>, content: &str, width: usize) {
             .fg(Color::Rgb(190, 190, 185))
             .add_modifier(Modifier::BOLD),
     ));
+    let mut copy_lines = vec![CopyLine::content(
+        2,
+        truncate_width(heading, width.saturating_sub(2)),
+    )];
     for row in content {
         if let Some(error) = row.strip_prefix("! ") {
             lines.push(Line::styled(
                 truncate_width(&format!("    {error}"), width),
                 Style::default().fg(Color::Red),
+            ));
+            copy_lines.last_mut().expect("heading exists").break_after = CopyBreak::Hard;
+            copy_lines.push(CopyLine::content(
+                4,
+                truncate_width(error, width.saturating_sub(4)),
             ));
             continue;
         }
@@ -2883,7 +3275,13 @@ fn push_actions(lines: &mut Vec<Line<'static>>, content: &str, width: usize) {
                 Style::default().fg(Color::Rgb(165, 165, 160)),
             ),
         ]));
+        copy_lines.last_mut().expect("heading exists").break_after = CopyBreak::Hard;
+        copy_lines.push(CopyLine::content(
+            4,
+            truncate_width(detail, width.saturating_sub(4)),
+        ));
     }
+    copy_lines
 }
 
 fn turn_divider(label: &str, width: usize) -> String {
@@ -3159,6 +3557,58 @@ mod tests {
 
     fn is_user_background(line: &Line<'_>) -> bool {
         line.style.bg == Some(Color::Rgb(38, 40, 45))
+    }
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn copy_row(app: &App, text: &str) -> usize {
+        transcript_copy_lines(app)
+            .iter()
+            .position(|line| line.text.as_deref() == Some(text))
+            .unwrap_or_else(|| panic!("missing copy row {text:?}"))
+    }
+
+    fn screen_point(app: &App, row: usize, column: usize) -> (u16, u16) {
+        let viewport = app.selection_viewport.expect("selection viewport");
+        assert!((viewport.first_row..viewport.first_row + viewport.rows).contains(&row));
+        (
+            viewport.area.x + column as u16,
+            viewport.screen_row + (row - viewport.first_row) as u16,
+        )
+    }
+
+    fn drag_selection(app: &mut App, start: (usize, usize), end: (usize, usize)) -> String {
+        let (start_column, start_row) = screen_point(app, start.0, start.1);
+        let (end_column, end_row) = screen_point(app, end.0, end.1);
+        assert_eq!(
+            app.on_mouse(mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                start_column,
+                start_row,
+            )),
+            None
+        );
+        assert_eq!(
+            app.on_mouse(mouse(
+                MouseEventKind::Drag(MouseButton::Left),
+                end_column,
+                end_row,
+            )),
+            None
+        );
+        app.on_mouse(mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            end_column,
+            end_row,
+        ))
+        .expect("copied selection")
     }
 
     #[test]
@@ -4544,6 +4994,229 @@ mod tests {
     }
 
     #[test]
+    fn mouse_selection_clips_one_line_and_excludes_ui_cells() {
+        let mut app = app();
+        app.push_transcript("phi", "abcdef");
+        let mut terminal = Terminal::new(TestBackend::new(20, 10)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let row = copy_row(&app, "abcdef");
+
+        assert_eq!(drag_selection(&mut app, (row, 3), (row, 5)), "bcd");
+        assert_eq!(drag_selection(&mut app, (row, 0), (row, 19)), "abcdef");
+
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let viewport = app.selection_viewport.unwrap();
+        let y = viewport.screen_row + (row - viewport.first_row) as u16;
+        let buffer = terminal.backend().buffer();
+        assert!(
+            !buffer
+                .cell((0, y))
+                .unwrap()
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+        assert!(
+            buffer
+                .cell((2, y))
+                .unwrap()
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+        assert!(
+            !buffer
+                .cell((8, y))
+                .unwrap()
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+    }
+
+    #[test]
+    fn selection_joins_soft_wraps_without_newlines() {
+        let mut app = app();
+        app.push_transcript("phi", "abcdefghij");
+        let mut terminal = Terminal::new(TestBackend::new(10, 10)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let first = copy_row(&app, "abcdefgh");
+        let second = copy_row(&app, "ij");
+
+        assert_eq!(
+            drag_selection(&mut app, (first, 2), (second, 3)),
+            "abcdefghij"
+        );
+    }
+
+    #[test]
+    fn selection_preserves_hard_breaks_blank_lines_and_block_boundaries() {
+        let mut transcript = app();
+        transcript.push_transcript("phi", "alpha\n\nbeta");
+        transcript.push_transcript("phi", "gamma");
+        let mut terminal = Terminal::new(TestBackend::new(24, 14)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut transcript)).unwrap();
+        let alpha = copy_row(&transcript, "alpha");
+        let gamma = copy_row(&transcript, "gamma");
+
+        assert_eq!(
+            drag_selection(&mut transcript, (alpha, 2), (gamma, 6)),
+            "alpha\n\nbeta\ngamma"
+        );
+
+        let mut across_turn = app();
+        across_turn.push_transcript("phi", "first message");
+        across_turn.push_transcript("turn_end", "Worked for 1s");
+        across_turn.push_transcript("response_start", "");
+        across_turn.push_transcript("you", "second message");
+        let mut terminal = Terminal::new(TestBackend::new(30, 18)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut across_turn))
+            .unwrap();
+        let first = copy_row(&across_turn, "first message");
+        let second = copy_row(&across_turn, "second message");
+        assert_eq!(
+            drag_selection(&mut across_turn, (first, 2), (second, 15)),
+            "first message\nsecond message"
+        );
+    }
+
+    #[test]
+    fn fenced_code_selection_preserves_code_lines_without_fences() {
+        let mut app = app();
+        app.push_transcript(
+            "phi",
+            "Before\n\n```text\nfirst code line\nsecond code line\n```\n\nAfter",
+        );
+        let mut terminal = Terminal::new(TestBackend::new(30, 14)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let first = copy_row(&app, "first code line");
+        let second = copy_row(&app, "second code line");
+
+        assert_eq!(
+            drag_selection(&mut app, (first, 2), (second, 17)),
+            "first code line\nsecond code line"
+        );
+    }
+
+    #[test]
+    fn selection_uses_graphemes_and_double_width_terminal_cells() {
+        let mut app = app();
+        app.push_transcript("phi", "a界🙂e\u{301}z");
+        let mut terminal = Terminal::new(TestBackend::new(20, 10)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let row = copy_row(&app, "a界🙂e\u{301}z");
+
+        assert_eq!(drag_selection(&mut app, (row, 4), (row, 7)), "界🙂e\u{301}");
+    }
+
+    #[test]
+    fn wheel_scrolling_keeps_selection_coordinates_in_the_visible_viewport() {
+        let mut app = app();
+        app.push_transcript(
+            "phi",
+            (0..30)
+                .map(|index| format!("line{index:02}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(16, 8)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let bottom_scroll = app.scroll;
+        assert_eq!(app.on_mouse(mouse(MouseEventKind::ScrollUp, 0, 0)), None);
+        assert_eq!(app.scroll, bottom_scroll - 3);
+        assert!(!app.follow);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+
+        let viewport = app.selection_viewport.unwrap();
+        let lines = transcript_copy_lines(&app);
+        let row = (viewport.first_row..viewport.first_row + viewport.rows)
+            .find(|row| {
+                lines[*row]
+                    .text
+                    .as_ref()
+                    .is_some_and(|text| !text.is_empty())
+            })
+            .expect("visible transcript content");
+        let line = lines[row].text.as_deref().unwrap();
+        let column = lines[row].column;
+        let end = column + UnicodeWidthStr::width(line) - 1;
+        assert_eq!(drag_selection(&mut app, (row, column), (row, end)), line);
+    }
+
+    #[test]
+    fn resizing_rebuilds_selection_coordinates_for_the_new_wrap_width() {
+        let mut app = app();
+        app.push_transcript("phi", "abcdefghijklmno");
+        let mut terminal = Terminal::new(TestBackend::new(20, 10)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let row = copy_row(&app, "abcdefghijklmno");
+        let _ = drag_selection(&mut app, (row, 2), (row, 4));
+
+        drop(terminal);
+        let mut terminal = Terminal::new(TestBackend::new(12, 10)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(app.selection.is_none());
+        assert_eq!(app.selection_viewport.unwrap().width, 12);
+        let first = copy_row(&app, "abcdefghij");
+        let second = copy_row(&app, "klmno");
+        assert_eq!(
+            drag_selection(&mut app, (first, 2), (second, 6)),
+            "abcdefghijklmno"
+        );
+    }
+
+    #[test]
+    fn mouse_drag_lifecycle_ignores_unstarted_and_non_left_drags() {
+        let mut app = app();
+        app.push_transcript("phi", "copy me");
+        let mut terminal = Terminal::new(TestBackend::new(20, 10)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let row = copy_row(&app, "copy me");
+        let (column, screen_row) = screen_point(&app, row, 2);
+
+        assert_eq!(
+            app.on_mouse(mouse(
+                MouseEventKind::Drag(MouseButton::Left),
+                column,
+                screen_row,
+            )),
+            None
+        );
+        assert_eq!(
+            app.on_mouse(mouse(
+                MouseEventKind::Down(MouseButton::Right),
+                column,
+                screen_row,
+            )),
+            None
+        );
+        assert!(app.selection.is_none());
+        assert_eq!(
+            app.on_mouse(mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                column,
+                screen_row,
+            )),
+            None
+        );
+        assert_eq!(
+            app.on_mouse(mouse(
+                MouseEventKind::Up(MouseButton::Left),
+                column,
+                screen_row,
+            )),
+            None
+        );
+        assert!(app.selection.is_none());
+        assert_eq!(drag_selection(&mut app, (row, 8), (row, 2)), "copy me");
+    }
+
+    #[test]
+    fn clipboard_copy_emits_osc_52_plain_text() {
+        let mut output = Vec::new();
+        write_terminal_clipboard(&mut output, "first\nsecond").unwrap();
+        assert_eq!(output, b"\x1b]52;c;Zmlyc3QKc2Vjb25k\x07");
+    }
+
+    #[test]
     fn renders_one_row_terminal_without_hiding_status() {
         let mut app = app();
         app.push_transcript("phi", "hello");
@@ -5577,7 +6250,7 @@ mod tests {
         assert_eq!(app.scroll, 27);
         assert!(!app.follow);
 
-        app.on_mouse(MouseEventKind::ScrollDown);
+        app.on_mouse(mouse(MouseEventKind::ScrollDown, 0, 0));
         assert_eq!(app.scroll, 30);
         assert!(!app.follow);
     }
