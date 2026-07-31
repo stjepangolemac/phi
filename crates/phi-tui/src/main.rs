@@ -770,7 +770,7 @@ impl App {
             }
             RuntimeEvent::ActivityChanged { activity } => match activity.as_str() {
                 "compacting" | "selective_compacting" => {
-                    self.final_response_rendered = !self.current_model.is_empty();
+                    self.final_response_rendered = !self.current_model.trim().is_empty();
                     self.flush_model();
                     self.compaction_started = Some(Instant::now());
                     self.status = "compacting".into();
@@ -789,8 +789,15 @@ impl App {
             RuntimeEvent::ModelDelta { content } => {
                 self.current_commentary = None;
                 self.current_reasoning_summary = None;
-                self.mark_response_start_after_activity();
+                let starts_response =
+                    self.current_model.trim().is_empty() && !content.trim().is_empty();
+                if starts_response {
+                    self.mark_response_start_after_activity();
+                }
                 self.current_model.push_str(&content);
+                if self.current_model.trim().is_empty() {
+                    return;
+                }
                 self.current_model_changed();
             }
             RuntimeEvent::CommentaryDelta { content } => {
@@ -964,8 +971,8 @@ impl App {
                 self.current_commentary = None;
                 self.current_reasoning_summary = None;
                 if !self.final_response_rendered
-                    && self.current_model.is_empty()
-                    && !content.is_empty()
+                    && self.current_model.trim().is_empty()
+                    && !content.trim().is_empty()
                 {
                     self.mark_response_start_after_activity();
                     self.current_model = content;
@@ -1072,11 +1079,16 @@ impl App {
     }
 
     fn flush_model(&mut self) {
-        if !self.current_model.is_empty() {
-            let content = std::mem::take(&mut self.current_model);
-            self.current_model_changed();
-            self.push_transcript("phi", content);
+        if self.current_model.trim().is_empty() {
+            if !self.current_model.is_empty() {
+                self.current_model.clear();
+                self.current_model_changed();
+            }
+            return;
         }
+        let content = std::mem::take(&mut self.current_model);
+        self.current_model_changed();
+        self.push_transcript("phi", content);
     }
 
     fn restore_history(&mut self, messages: Vec<serde_json::Value>) {
@@ -1176,7 +1188,7 @@ impl App {
     }
 
     fn mark_response_start_after_activity(&mut self) {
-        if !self.current_model.is_empty() {
+        if !self.current_model.trim().is_empty() {
             return;
         }
         let mut activity_rendered = false;
@@ -2036,7 +2048,7 @@ fn cached_transcript_height(app: &App) -> usize {
 }
 
 fn sync_live_model_cache(app: &mut App, width: usize) {
-    if !app.current_model.is_empty() {
+    if !app.current_model.trim().is_empty() {
         let previous_kind = app
             .transcript_cache
             .iter()
@@ -2082,6 +2094,25 @@ fn cached_live_model_height(app: &App) -> usize {
         .map_or(0, |cache| cache.block.lines.len())
 }
 
+fn trailing_actions_are_working(app: &App, previous_kind: Option<TranscriptBlockKind>) -> bool {
+    if previous_kind != Some(TranscriptBlockKind::Actions) {
+        return false;
+    }
+    app.transcript
+        .iter()
+        .rev()
+        .find_map(|(role, content)| {
+            (TranscriptBlockKind::from_role(role) == TranscriptBlockKind::Actions).then_some(
+                content
+                    .lines()
+                    .next()
+                    .unwrap_or("Working")
+                    .starts_with("Working"),
+            )
+        })
+        .unwrap_or(false)
+}
+
 fn live_transcript_tail(app: &App, width: usize) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let mut previous_kind = app
@@ -2097,8 +2128,12 @@ fn live_transcript_tail(app: &App, width: usize) -> Vec<Line<'static>> {
                 .find(|block| !block.lines.is_empty())
                 .map(|block| block.kind)
         });
+    // An active actions block renders its own live status. Use the rendered tail
+    // rather than the lifecycle map: normal and detached cleanup do not end together.
+    let actions_own_activity =
+        trailing_actions_are_working(app, previous_kind) && app.status != "compacting";
     if let Some(turn_started) = app.turn_started
-        && app.action_groups.is_empty()
+        && !actions_own_activity
     {
         let (activity, started) = if app.status == "compacting" {
             ("Compacting", app.compaction_started.unwrap_or(turn_started))
@@ -2378,6 +2413,9 @@ fn activity_indicator(state: &ThrobberState, label: &str, width: usize) -> Line<
 }
 
 fn push_markdown(lines: &mut Vec<Line<'static>>, role: &str, content: &str, width: usize) {
+    if role == "phi" && content.trim().is_empty() {
+        return;
+    }
     let block_style = if role == "you" {
         Style::default().bg(Color::Rgb(38, 40, 45))
     } else {
@@ -3595,6 +3633,166 @@ mod tests {
     }
 
     #[test]
+    fn working_activity_follows_the_rendered_actions_tail() {
+        let mut app = app();
+        app.turn_started = Some(Instant::now());
+        app.status = "working".into();
+        app.on_runtime(RuntimeEvent::ToolStarted {
+            call_id: "compute-1".into(),
+            name: "compute".into(),
+            arguments: serde_json::json!({ "code": "return await files.read({path: 'README.md'})" }),
+        });
+        app.on_runtime(RuntimeEvent::CapabilityStarted {
+            execution_id: "compute-1".into(),
+            call_id: "cap-1".into(),
+            name: "files.read".into(),
+            label: "files.read README.md".into(),
+        });
+
+        let active = transcript_text(&mut app, 60).to_string();
+        assert!(active.contains("Working ·"));
+        assert!(!active.contains("Working for"));
+
+        app.on_runtime(RuntimeEvent::CapabilityCompleted {
+            execution_id: "compute-1".into(),
+            call_id: "cap-1".into(),
+            name: "files.read".into(),
+            duration_ms: 4,
+            error: None,
+        });
+        app.on_runtime(RuntimeEvent::ToolCompleted {
+            call_id: "compute-1".into(),
+            name: "compute".into(),
+            result: serde_json::json!({ "content": "README" }),
+        });
+        assert!(app.action_groups.is_empty());
+
+        let completed = transcript_text(&mut app, 60).to_string();
+        let completed_action = completed.find("Completed 1 action").unwrap();
+        let activity = completed.find("Working for").unwrap();
+        assert!(activity > completed_action);
+
+        app.on_runtime(RuntimeEvent::ModelDelta {
+            content: "The model resumed.".into(),
+        });
+        let resumed = transcript_text(&mut app, 60).to_string();
+        let model = resumed.find("The model resumed.").unwrap();
+        let activity = resumed.find("Working for").unwrap();
+        assert!(
+            activity > model,
+            "activity rendered before model: {resumed:?}"
+        );
+    }
+
+    #[test]
+    fn rendered_live_actions_own_activity_without_lifecycle_state() {
+        let mut app = app();
+        app.turn_started = Some(Instant::now());
+        app.status = "working".into();
+        app.push_transcript("actions", "Working · 4ms");
+
+        let rendered = transcript_text(&mut app, 40).to_string();
+        assert!(!rendered.contains("Working for"));
+    }
+
+    #[test]
+    fn detached_actions_show_model_activity_after_terminal_cleanup() {
+        let mut app = app();
+        app.turn_started = Some(Instant::now());
+        app.status = "working".into();
+        app.on_runtime(RuntimeEvent::ToolStarted {
+            call_id: "compute-1".into(),
+            name: "compute".into(),
+            arguments: serde_json::json!({}),
+        });
+        app.on_runtime(RuntimeEvent::ComputeDetached {
+            job_id: "job-1".into(),
+            execution_id: "compute-1".into(),
+        });
+        app.on_runtime(RuntimeEvent::ToolCompleted {
+            call_id: "compute-1".into(),
+            name: "compute".into(),
+            result: serde_json::json!({ "jobId": "job-1", "status": "running" }),
+        });
+        assert!(
+            !transcript_text(&mut app, 40)
+                .to_string()
+                .contains("Working for")
+        );
+
+        app.on_runtime(RuntimeEvent::ComputeCompleted {
+            job_id: "job-1".into(),
+        });
+        let rendered = transcript_text(&mut app, 40).to_string();
+        let completed = rendered.find("Completed 0 actions").unwrap();
+        let activity = rendered.find("Working for").unwrap();
+        assert!(activity > completed);
+    }
+
+    #[test]
+    fn whitespace_model_deltas_do_not_displace_a_live_actions_tail() {
+        let mut app = app();
+        app.turn_started = Some(Instant::now());
+        app.status = "working".into();
+        app.on_runtime(RuntimeEvent::ToolStarted {
+            call_id: "compute-1".into(),
+            name: "compute".into(),
+            arguments: serde_json::json!({}),
+        });
+        app.on_runtime(RuntimeEvent::ModelDelta {
+            content: " \n\t".into(),
+        });
+
+        let whitespace = transcript_text(&mut app, 40);
+        assert!(app.current_model_cache.is_none());
+        assert!(!whitespace.to_string().contains("Working for"));
+
+        app.on_runtime(RuntimeEvent::ModelDelta {
+            content: "The response.".into(),
+        });
+        let resumed = transcript_text(&mut app, 40).to_string();
+        let response = resumed.find("The response.").unwrap();
+        let activity = resumed.find("Working for").unwrap();
+        assert!(
+            activity > response,
+            "activity rendered before response: {resumed:?}"
+        );
+    }
+
+    #[test]
+    fn whitespace_model_deltas_do_not_suppress_a_compaction_fallback() {
+        let mut app = app();
+        app.turn_started = Some(Instant::now());
+        app.status = "working".into();
+        app.on_runtime(RuntimeEvent::ModelDelta {
+            content: " \n\t".into(),
+        });
+        app.on_runtime(RuntimeEvent::ActivityChanged {
+            activity: "selective_compacting".into(),
+        });
+        app.on_runtime(RuntimeEvent::Finished {
+            content: "Final fallback.".into(),
+        });
+
+        assert!(
+            app.transcript
+                .iter()
+                .any(|(role, content)| role == "phi" && content == "Final fallback.")
+        );
+    }
+
+    #[test]
+    fn compaction_activity_is_not_hidden_by_a_trailing_actions_block() {
+        let mut app = app();
+        app.turn_started = Some(Instant::now());
+        app.status = "compacting".into();
+        app.push_transcript("actions", "Working · 4ms");
+
+        let rendered = transcript_text(&mut app, 40).to_string();
+        assert!(rendered.contains("Compacting for"));
+    }
+
+    #[test]
     fn cancellation_finalizes_running_actions() {
         let mut app = app();
         app.on_runtime(RuntimeEvent::ToolStarted {
@@ -4473,10 +4671,17 @@ mod tests {
     #[test]
     fn retry_activity_is_visible_until_work_resumes() {
         let mut app = app();
+        app.turn_started = Some(Instant::now());
+        app.push_transcript("actions", "Completed 1 action · 4ms");
         app.on_runtime(RuntimeEvent::ActivityChanged {
             activity: "reconnecting 1/4 in 200ms".into(),
         });
         assert_eq!(app.status, "reconnecting 1/4 in 200ms");
+        assert!(
+            transcript_text(&mut app, 40)
+                .to_string()
+                .contains("Working for")
+        );
         app.on_runtime(RuntimeEvent::ActivityChanged {
             activity: "working".into(),
         });
