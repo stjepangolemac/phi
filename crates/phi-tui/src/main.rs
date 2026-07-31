@@ -1168,6 +1168,9 @@ impl App {
                         error: message["error"].as_str().map(str::to_owned),
                     });
                 }
+                Some("notification") if message["name"] == "compute.completed" => {
+                    self.push_transcript("note", "Compute job finished");
+                }
                 Some("notification") => {
                     let content = message["content"].as_str().unwrap_or_default();
                     if !content.is_empty() {
@@ -3918,6 +3921,30 @@ mod tests {
         assert_eq!(app.transcript[0].0, "actions");
         assert!(app.transcript[0].1.starts_with("Completed 1 action · "));
         assert!(app.transcript[0].1.contains("✓ files.read README.md · 3ms"));
+    }
+
+    #[test]
+    fn restored_history_hides_compute_completion_snapshot() {
+        let mut app = app();
+        let sensitive = "sensitive terminal result ".repeat(2_000);
+        app.on_runtime(RuntimeEvent::History {
+            messages: vec![serde_json::json!({
+                "kind": "notification",
+                "name": "compute.completed",
+                "content": serde_json::json!({
+                    "jobId": "job-sensitive",
+                    "status": "completed",
+                    "result": { "value": sensitive },
+                }).to_string(),
+            })],
+        });
+
+        assert_eq!(
+            app.transcript,
+            [("note".into(), "Compute job finished".into())]
+        );
+        assert!(!app.transcript[0].1.contains("sensitive"));
+        assert!(!app.transcript[0].1.contains("job-sensitive"));
     }
 
     #[test]

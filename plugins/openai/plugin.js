@@ -123,10 +123,26 @@ function inputItems(messages) {
       }];
     }
     if (message.kind === "notification") {
+      let role = "developer";
+      let text = message.content;
+      if (message.name === "compute.completed") {
+        let content = message.content;
+        try {
+          content = JSON.parse(content);
+        } catch {
+          // Keep malformed legacy content as text inside the typed envelope.
+        }
+        role = "user";
+        text = JSON.stringify({
+          kind: "notification",
+          name: message.name,
+          content,
+        });
+      }
       return [{
         type: "message",
-        role: "developer",
-        content: [{ type: "input_text", text: message.content }],
+        role,
+        content: [{ type: "input_text", text }],
       }];
     }
     const callId = message.callId ?? message.call_id;

@@ -983,20 +983,6 @@ async fn run_inner(
                     }
                     continue;
                 }
-            } else if arbitrate_detached_inputs(
-                DetachedWake::Pending,
-                &mut compute_done_rx,
-                &mut steering,
-                &mut detached_jobs,
-                &session,
-                &mut state,
-                events,
-            )?
-            .resume
-            {
-                continue;
-            }
-            if detached_jobs.is_empty() {
                 send(
                     events,
                     RuntimeEvent::ActivityChanged {
@@ -1017,6 +1003,25 @@ async fn run_inner(
                     content: provider.output,
                 },
             )?;
+            if arbitrate_detached_inputs(
+                DetachedWake::Pending,
+                &mut compute_done_rx,
+                &mut steering,
+                &mut detached_jobs,
+                &session,
+                &mut state,
+                events,
+            )?
+            .resume
+            {
+                send(
+                    events,
+                    RuntimeEvent::ActivityChanged {
+                        activity: "working".into(),
+                    },
+                )?;
+                continue;
+            }
             loop {
                 let wake = tokio::select! {
                     _ = cancellation.cancelled() => bail!("cancelled"),
@@ -3342,6 +3347,30 @@ export default {
             messages: [],
           };
         }
+        if (prompt === "runtime-detached-stream-boundary") {
+          if (results.length === 0) return {
+            toolCalls: [{
+              callId: "detach-stream", name: "compute", arguments: JSON.stringify({
+                code: "return await fixture.read({delayMs: 100});", detachAfterMs: 0,
+              }),
+            }],
+            messages: [],
+          };
+          const completion = params.messages.some((message) =>
+            message.kind === "notification" && message.name === "compute.completed"
+          );
+          if (!completion) {
+            context.emit("model_delta", "streamed detached boundary");
+            await new Promise((resolve) => setTimeout(resolve, 300));
+          }
+          return {
+            output: completion
+              ? "streamed completion handled"
+              : "streamed detached boundary",
+            turnComplete: true,
+            messages: [],
+          };
+        }
         if (results.length === 0) {
           return {
             toolCalls: [{ callId: "first", name: "compute", arguments: JSON.stringify({ code: "return await fixture.read();" }) }],
@@ -3770,6 +3799,126 @@ export default {
                         .count(),
                     2
                 );
+                running.await.unwrap().unwrap();
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn detached_completion_during_stream_emits_ordered_response_boundaries() {
+        let _runtime = isolate_top_level_runtime().await;
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let cwd = tempfile::tempdir().unwrap();
+                let (home, fixture_host, _) = child_test_host(cwd.path()).await;
+                drop(fixture_host);
+                let options = runtime_test_options(&home, cwd.path());
+                let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+                let (_steering_tx, steering_rx) = mpsc::unbounded_channel();
+                let cancellation = CancellationToken::new();
+                let run_cancellation = cancellation.clone();
+                let running = tokio::task::spawn_local(async move {
+                    run(
+                        options,
+                        vec!["runtime-detached-stream-boundary".into()],
+                        &events_tx,
+                        steering_rx,
+                        &run_cancellation,
+                    )
+                    .await
+                });
+                let mut events = Vec::new();
+
+                loop {
+                    let event = tokio::time::timeout(Duration::from_secs(4), events_rx.recv())
+                        .await
+                        .expect("runtime did not finish the streamed boundary race")
+                        .expect("runtime stopped during the streamed boundary race");
+                    let terminal = matches!(
+                        &event,
+                        RuntimeEvent::Finished { content }
+                            if content == "streamed completion handled"
+                    );
+                    events.push(event);
+                    if terminal {
+                        break;
+                    }
+                }
+
+                let boundaries = events
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, event)| match event {
+                        RuntimeEvent::Finished { content } => Some((index, content.as_str())),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    boundaries
+                        .iter()
+                        .map(|(_, content)| *content)
+                        .collect::<Vec<_>>(),
+                    ["streamed detached boundary", "streamed completion handled"]
+                );
+                let streamed = events
+                    .iter()
+                    .position(|event| {
+                        matches!(
+                            event,
+                            RuntimeEvent::ModelDelta { content }
+                                if content == "streamed detached boundary"
+                        )
+                    })
+                    .expect("missing streamed response content");
+                let completion = events
+                    .iter()
+                    .position(|event| matches!(event, RuntimeEvent::ComputeCompleted { .. }))
+                    .expect("missing detached completion classification");
+                assert!(streamed < boundaries[0].0);
+                assert!(boundaries[0].0 < completion);
+                assert!(completion < boundaries[1].0);
+                let resumed = events
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, event)| {
+                        (index > completion
+                            && matches!(
+                                event,
+                                RuntimeEvent::ActivityChanged { activity }
+                                    if activity == "working"
+                            ))
+                        .then_some(index)
+                    })
+                    .expect("missing working activity after detached completion");
+                assert!(resumed < boundaries[1].0);
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|event| matches!(event, RuntimeEvent::ComputeDetached { .. }))
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|event| matches!(event, RuntimeEvent::ComputeCompleted { .. }))
+                        .count(),
+                    1
+                );
+                let ready = events
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, event)| {
+                        matches!(
+                            event,
+                            RuntimeEvent::ActivityChanged { activity } if activity == "ready"
+                        )
+                        .then_some(index)
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(ready.len(), 1);
+                assert!(boundaries[0].0 < ready[0]);
+                assert!(ready[0] < boundaries[1].0);
                 running.await.unwrap().unwrap();
             })
             .await;
