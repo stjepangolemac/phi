@@ -50,7 +50,8 @@ Deno.test("provider exposes exactly the compute lifecycle tools", () => {
   }
   for (
     const expected of [
-      "after compute.completed",
+      "compute.completed notification already contains",
+      "use it directly without polling",
       "Do not poll repeatedly or solely to wait",
       "rely on completion notification",
       "one bounded in-turn wait",

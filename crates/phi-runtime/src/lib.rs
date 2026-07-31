@@ -833,7 +833,7 @@ async fn run_inner(
     let home = home_for_config(&options.config_path)?;
     initialize_at(&home)?;
     let (host, mut registry) = plugin_host(&options).await?;
-    let (compute_done_tx, mut compute_done_rx) = mpsc::unbounded_channel::<String>();
+    let (compute_done_tx, mut compute_done_rx) = mpsc::unbounded_channel::<ComputeCompletion>();
     let mut detached_jobs = HashSet::new();
     if let Some(name) = registry
         .capabilities
@@ -1150,7 +1150,7 @@ async fn handle_compute_tool(
     execution_id: &str,
     parent_cancellation: &CancellationToken,
     jobs: Arc<Mutex<HashMap<String, Arc<ComputeJob>>>>,
-    completed: mpsc::UnboundedSender<String>,
+    completed: mpsc::UnboundedSender<ComputeCompletion>,
     runtime_events: mpsc::UnboundedSender<RuntimeEvent>,
 ) -> Value {
     let Some(arguments) = arguments.as_object() else {
@@ -1478,7 +1478,7 @@ fn spawn_compute(
     state: SessionState,
     session_id: String,
     source: ComputeSource,
-    completed: mpsc::UnboundedSender<String>,
+    completed: mpsc::UnboundedSender<ComputeCompletion>,
     runtime_events: mpsc::UnboundedSender<RuntimeEvent>,
 ) {
     let session_log = home_for_config(&options.config_path)
@@ -1641,7 +1641,11 @@ fn spawn_compute(
             let _ = runtime_events.send(event);
         }
         job.changed.notify_waiters();
-        let _ = completed.send(job.id.clone());
+        let snapshot = job_snapshot(&job, None).await;
+        let _ = completed.send(ComputeCompletion {
+            job_id: job.id.clone(),
+            snapshot,
+        });
     });
 }
 
@@ -1923,33 +1927,42 @@ fn poll_result_limit(snapshot: &Value) -> usize {
     MAX_COMPUTE_OUTPUT_BYTES.saturating_sub(base_bytes.saturating_add(POLL_ENVELOPE_RESERVE_BYTES))
 }
 
-fn compute_completion_message(job_id: &str) -> Value {
-    json!({ "kind": "notification", "name": "compute.completed",
-        "content": format!("Compute job {job_id} reached a terminal state. Call compute_poll with its jobId.") })
+#[derive(Clone, Debug, PartialEq)]
+struct ComputeCompletion {
+    job_id: String,
+    snapshot: Value,
+}
+
+fn compute_completion_message(completion: &ComputeCompletion) -> Value {
+    json!({
+        "kind": "notification",
+        "name": "compute.completed",
+        "content": completion.snapshot.to_string(),
+    })
 }
 
 enum DetachedWake {
     Pending,
-    Completion(Option<String>),
+    Completion(Option<ComputeCompletion>),
     Steering(Option<Vec<String>>),
 }
 
 #[derive(Default)]
 struct DetachedInputs {
-    completed: Vec<String>,
+    completed: Vec<ComputeCompletion>,
     steering: Vec<String>,
     channel_closed: bool,
 }
 
 fn drain_detached_inputs(
     wake: DetachedWake,
-    completed: &mut mpsc::UnboundedReceiver<String>,
+    completed: &mut mpsc::UnboundedReceiver<ComputeCompletion>,
     steering: &mut mpsc::UnboundedReceiver<Vec<String>>,
 ) -> DetachedInputs {
     let mut batch = DetachedInputs::default();
     match wake {
         DetachedWake::Pending => {}
-        DetachedWake::Completion(Some(job_id)) => batch.completed.push(job_id),
+        DetachedWake::Completion(Some(completion)) => batch.completed.push(completion),
         DetachedWake::Steering(Some(messages)) => batch.steering.extend(messages),
         DetachedWake::Completion(None) | DetachedWake::Steering(None) => {
             batch.channel_closed = true;
@@ -1972,7 +1985,7 @@ struct DetachedArbitration {
 #[allow(clippy::too_many_arguments)]
 fn arbitrate_detached_inputs(
     wake: DetachedWake,
-    completed: &mut mpsc::UnboundedReceiver<String>,
+    completed: &mut mpsc::UnboundedReceiver<ComputeCompletion>,
     steering: &mut mpsc::UnboundedReceiver<Vec<String>>,
     detached_jobs: &mut HashSet<String>,
     session: &phi_core::session::Session,
@@ -1981,15 +1994,15 @@ fn arbitrate_detached_inputs(
 ) -> Result<DetachedArbitration> {
     let batch = drain_detached_inputs(wake, completed, steering);
     let mut resume = false;
-    for job_id in batch.completed {
-        if detached_jobs.remove(&job_id) {
+    for completion in batch.completed {
+        if detached_jobs.remove(&completion.job_id) {
             send(
                 events,
                 RuntimeEvent::ComputeCompleted {
-                    job_id: job_id.clone(),
+                    job_id: completion.job_id.clone(),
                 },
             )?;
-            state.messages.push(compute_completion_message(&job_id));
+            state.messages.push(compute_completion_message(&completion));
             resume = true;
         }
     }
@@ -2266,7 +2279,7 @@ async fn child_agent_loop_inner(
         "role": "user",
         "content": prompt,
     })];
-    let (completed, mut completed_rx) = mpsc::unbounded_channel::<String>();
+    let (completed, mut completed_rx) = mpsc::unbounded_channel::<ComputeCompletion>();
     let (runtime_events, _runtime_events_rx) = mpsc::unbounded_channel();
     let mut detached_jobs = HashSet::new();
     let child_options = RunOptions {
@@ -2287,9 +2300,9 @@ async fn child_agent_loop_inner(
         if cancellation.is_cancelled() {
             return Err(agent_error("cancelled", "parent call was cancelled"));
         }
-        while let Ok(job_id) = completed_rx.try_recv() {
-            if detached_jobs.remove(&job_id) {
-                messages.push(compute_completion_message(&job_id));
+        while let Ok(completion) = completed_rx.try_recv() {
+            if detached_jobs.remove(&completion.job_id) {
+                messages.push(compute_completion_message(&completion));
             }
         }
         let mut stream = host
@@ -2354,14 +2367,14 @@ async fn child_agent_loop_inner(
                             return Err(agent_error("cancelled", "parent call was cancelled"));
                         }
                         completed = completed_rx.recv() => {
-                            let Some(job_id) = completed else {
+                            let Some(completion) = completed else {
                                 return Err(agent_error(
                                     "provider_failure",
                                     "compute completion channel stopped",
                                 ));
                             };
-                            if detached_jobs.remove(&job_id) {
-                                messages.push(compute_completion_message(&job_id));
+                            if detached_jobs.remove(&completion.job_id) {
+                                messages.push(compute_completion_message(&completion));
                                 break;
                             }
                         }
@@ -2858,8 +2871,10 @@ revised response. \
 Keep working until the user's objective is complete. Send progress as commentary. When a compute \
 job detaches and no useful independent work remains, end the current response to suspend. Do not \
 call `compute_poll` merely to wait, repeatedly, or on a timer. Phi keeps the session open and \
-invokes you again with a `compute.completed` notification; then poll once for the terminal result \
-and continue. Suspending for a detached job is not the final answer to the user. Emit a user-facing \
+invokes you again with a `compute.completed` notification containing the default terminal poll \
+payload; use it directly instead of polling. After notification, call `compute_poll` only to \
+request capability output. \
+Suspending for a detached job is not the final answer to the user. Emit a user-facing \
 final answer only when the objective is complete or a concrete blocker requires user input. Do not \
 launch another agent harness, including Codex or Phi, through `exec` to delegate the task. \
 Use the frozen global APIs below for every external action. For example, call \
@@ -3266,9 +3281,12 @@ export default {
               code: "return await fixture.read({delayMs: 100});", detachAfterMs: 0,
             }) }], messages: [],
           };
-          const completion = params.messages.some((message) =>
+          const notification = params.messages.find((message) =>
             message.kind === "notification" && message.name === "compute.completed"
           );
+          const completion = notification &&
+            JSON.parse(notification.content).status === "completed" &&
+            JSON.parse(notification.content).result.value === "isolated";
           return {
             output: completion ? "detached completion handled" : "premature final",
             turnComplete: true,
@@ -3471,18 +3489,22 @@ export default {
     #[test]
     fn detached_input_batches_drain_completions_and_fifo_steering_once() {
         for completion_woke in [true, false] {
+            let completion = |job_id: &str| ComputeCompletion {
+                job_id: job_id.into(),
+                snapshot: json!({ "jobId": job_id, "status": "completed" }),
+            };
             let (completed_tx, mut completed_rx) = mpsc::unbounded_channel();
             let (steering_tx, mut steering_rx) = mpsc::unbounded_channel();
             let wake = if completion_woke {
-                completed_tx.send("job-2".into()).unwrap();
+                completed_tx.send(completion("job-2")).unwrap();
                 steering_tx.send(vec!["guide-1".into()]).unwrap();
                 steering_tx
                     .send(vec!["guide-2".into(), "guide-3".into()])
                     .unwrap();
-                DetachedWake::Completion(Some("job-1".into()))
+                DetachedWake::Completion(Some(completion("job-1")))
             } else {
-                completed_tx.send("job-1".into()).unwrap();
-                completed_tx.send("job-2".into()).unwrap();
+                completed_tx.send(completion("job-1")).unwrap();
+                completed_tx.send(completion("job-2")).unwrap();
                 steering_tx
                     .send(vec!["guide-2".into(), "guide-3".into()])
                     .unwrap();
@@ -3491,7 +3513,14 @@ export default {
 
             let batch = drain_detached_inputs(wake, &mut completed_rx, &mut steering_rx);
 
-            assert_eq!(batch.completed, ["job-1", "job-2"]);
+            assert_eq!(
+                batch
+                    .completed
+                    .iter()
+                    .map(|completion| completion.job_id.as_str())
+                    .collect::<Vec<_>>(),
+                ["job-1", "job-2"]
+            );
             assert_eq!(batch.steering, ["guide-1", "guide-2", "guide-3"]);
             assert!(!batch.channel_closed);
             assert!(completed_rx.try_recv().is_err());
@@ -4305,7 +4334,8 @@ export default {
             "no useful independent work remains",
             "Do not call `compute_poll` merely to wait, repeatedly, or on a timer",
             "`compute.completed` notification",
-            "then poll once for the terminal result",
+            "default terminal poll",
+            "use it directly instead of polling",
             "not the final answer to the user",
             "Do not launch another agent harness",
             "Use the test instructions.",
