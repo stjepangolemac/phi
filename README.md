@@ -44,7 +44,7 @@ phi doctor
 
 This installs the commit currently checked out. To reproduce a specific
 installation, check out its full commit ID before running `cargo install`.
-The repository pins Rust 1.88.0 in `rust-toolchain.toml`; rustup installs it
+The repository pins Rust 1.92.0 in `rust-toolchain.toml`; rustup installs it
 when needed. Install Deno 2.9.3 and ripgrep with their platform instructions
 before running the commands above. Prebuilt Phi binaries are not published yet.
 
