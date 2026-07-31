@@ -2126,8 +2126,11 @@ fn live_transcript_tail(app: &App, width: usize) -> Vec<Line<'static>> {
         });
     // An active actions block renders its own live status. Use the rendered tail
     // rather than the lifecycle map: normal and detached cleanup do not end together.
-    let actions_own_activity =
-        trailing_actions_are_working(app, previous_kind) && app.status != "compacting";
+    let actions_own_activity = trailing_actions_are_working(app, previous_kind)
+        && !matches!(
+            app.status.as_str(),
+            "compacting" | "waiting for compute jobs"
+        );
     if let Some(turn_started) = app.turn_started
         && !actions_own_activity
     {
@@ -3760,9 +3763,9 @@ mod tests {
     }
 
     #[test]
-    fn detached_actions_show_model_activity_after_terminal_cleanup() {
+    fn detached_actions_show_waiting_then_model_activity_after_terminal_cleanup() {
         let mut app = app();
-        app.turn_started = Some(Instant::now());
+        app.turn_started = Some(Instant::now() - Duration::from_secs(2));
         app.status = "working".into();
         app.on_runtime(RuntimeEvent::ToolStarted {
             call_id: "compute-1".into(),
@@ -3778,11 +3781,14 @@ mod tests {
             name: "compute".into(),
             result: serde_json::json!({ "jobId": "job-1", "status": "running" }),
         });
-        assert!(
-            !transcript_text(&mut app, 40)
-                .to_string()
-                .contains("Working for")
-        );
+        app.on_runtime(RuntimeEvent::Finished {
+            content: String::new(),
+        });
+        let rendered = transcript_text(&mut app, 60).to_string();
+        let actions = rendered.find("Working").unwrap();
+        let waiting = rendered.find("Waiting for compute jobs · 2s").unwrap();
+        assert!(waiting > actions);
+        assert!(app.action_groups.contains_key("compute-1"));
 
         app.on_runtime(RuntimeEvent::ComputeCompleted {
             job_id: "job-1".into(),
