@@ -31,11 +31,22 @@ This ethos is also a design lens. A feature should help inference resolve genuin
 Phi currently supports macOS and Linux. It requires
 [rustup](https://rustup.rs/), Deno 2.9.3, and
 [ripgrep](https://github.com/BurntSushi/ripgrep) on `PATH`. The process
-capability also requires `/bin/sh`.
+capability also requires `/bin/sh`. The bootstrap command requires `curl`
+and Git.
 
-Clone the repository and run the installer. It installs the binary with the
-committed dependency lockfile, then installs Phi's operator skill under
-`$PHI_HOME/skills/phi` (default: `~/.phi/skills/phi`):
+Run the bootstrap installer:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/stjepangolemac/phi/main/bootstrap.sh | sh
+```
+
+It creates a temporary checkout, installs the binary with the committed
+dependency lockfile, installs Phi's operator skill under
+`$PHI_HOME/skills/phi` (default: `~/.phi/skills/phi`), then removes the
+checkout.
+
+To inspect the source before installation, clone the repository and run the
+same installer directly:
 
 ```sh
 git clone https://github.com/stjepangolemac/phi.git
@@ -46,9 +57,9 @@ phi doctor
 
 The installer updates a skill that it previously managed. It refuses to replace
 a different, user-managed `phi` skill. Move that skill aside or use
-`./install.sh --force-skill` when replacement is intentional. Reinstalling
-replaces local changes inside a skill previously managed by the script. You can
-still install only the binary with
+`./install.sh --force-skill` from a checkout when replacement is intentional.
+Reinstalling replaces local changes inside a skill previously managed by the
+script. You can still install only the binary with
 `cargo install --path crates/phi-cli --locked --force`.
 
 This installs the commit currently checked out. To reproduce a specific
