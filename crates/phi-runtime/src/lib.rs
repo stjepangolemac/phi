@@ -1163,9 +1163,17 @@ async fn handle_compute_tool(
     };
     match name {
         "compute" => {
-            if !has_only(arguments, &["code", "path", "input", "detachAfterMs"]) {
+            if !has_only(
+                arguments,
+                &["code", "path", "input", "detachAfterMs", "inspect"],
+            ) {
                 return compute_error("invalid_arguments", "compute has unknown options");
             }
+            let inspect = match arguments.get("inspect") {
+                None => false,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => return compute_error("invalid_arguments", "inspect must be a boolean"),
+            };
             let source =
                 match resolve_compute_source(arguments, &options.workspace, parent_cancellation)
                     .await
@@ -1214,6 +1222,7 @@ async fn handle_compute_tool(
             }
             let snapshot = job_snapshot(&job, None).await;
             match snapshot["status"].as_str() {
+                _ if inspect => snapshot,
                 Some("completed") => snapshot.get("result").cloned().unwrap_or(Value::Null),
                 Some("failed") => compute_error(
                     "compute_failed",
@@ -5300,6 +5309,42 @@ return { input, child, capability, directory };
                 Arc::clone(&jobs), done.clone(), events.clone(),
             ).await;
             assert_eq!(before_threshold["value"], "isolated");
+
+            let inspected = handle_compute_tool(
+                "compute", json!({ "code": "return await fixture.read();", "inspect": true }),
+                Arc::clone(&host), &registry, &options, &state, "session-a", "tool-inspected", &cancellation,
+                Arc::clone(&jobs), done.clone(), events.clone(),
+            ).await;
+            assert_eq!(inspected["status"], "completed");
+            assert_eq!(inspected["result"]["value"], "isolated");
+            let inspected_job_id = inspected["jobId"].as_str().unwrap();
+            let inspected_capability_id = inspected["capabilities"][0]["id"].as_str().unwrap();
+            let inspected_output = handle_compute_tool(
+                "compute_poll", json!({
+                    "jobId": inspected_job_id,
+                    "output": { "capabilityId": inspected_capability_id, "bytes": 1 }
+                }),
+                Arc::clone(&host), &registry, &options, &state, "session-a", "tool-inspected-poll", &cancellation,
+                Arc::clone(&jobs), done.clone(), events.clone(),
+            ).await;
+            assert_eq!(inspected_output["output"]["capabilityId"], inspected_capability_id);
+            assert!(inspected_output["output"]["selectedBytes"].as_u64().unwrap() <= 1);
+
+            let invalid_inspect = handle_compute_tool(
+                "compute", json!({ "code": "return 1;", "inspect": "true" }),
+                Arc::clone(&host), &registry, &options, &state, "session-a", "tool-invalid-inspect", &cancellation,
+                Arc::clone(&jobs), done.clone(), events.clone(),
+            ).await;
+            assert_eq!(invalid_inspect["error"]["code"], "invalid_arguments");
+
+            let inspected_failure = handle_compute_tool(
+                "compute", json!({ "code": "throw new Error(\"failure\");", "inspect": true }),
+                Arc::clone(&host), &registry, &options, &state, "session-a", "tool-inspected-failure", &cancellation,
+                Arc::clone(&jobs), done.clone(), events.clone(),
+            ).await;
+            assert_eq!(inspected_failure["status"], "failed");
+            assert!(inspected_failure["jobId"].is_string());
+            assert!(inspected_failure["error"].is_string());
 
             let delayed = handle_compute_tool(
                 "compute", json!({ "code": "return await fixture.read({delayMs: 100});", "detachAfterMs": 10 }),

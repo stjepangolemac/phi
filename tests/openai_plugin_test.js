@@ -89,10 +89,13 @@ Deno.test("provider exposes exactly the compute lifecycle tools", () => {
   if (compute.parameters.required !== undefined) {
     throw new Error("compute source exclusivity must be enforced by core");
   }
-  for (const property of ["code", "path", "input", "detachAfterMs"]) {
+  for (const property of ["code", "path", "input", "detachAfterMs", "inspect"]) {
     if (!(property in compute.parameters.properties)) {
       throw new Error("compute schema missing " + property);
     }
+  }
+  if (compute.parameters.properties.inspect.type !== "boolean") {
+    throw new Error("compute inspect must be boolean");
   }
   if (!compute.parameters.properties.path.description.includes("UTF-8")) {
     throw new Error("compute path description missing UTF-8 semantics");
